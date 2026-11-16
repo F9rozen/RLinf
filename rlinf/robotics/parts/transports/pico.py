@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from typing import Any, Mapping, Optional
 
 import numpy as np
@@ -185,6 +186,8 @@ class PicoExpert:
         self._latest_data: Optional[dict[str, Any]] = None
         self._last_update_time = 0.0
         self._last_timestamp_ns: Optional[int] = None
+        self._button_events: deque[str] = deque(maxlen=64)
+        self._previous_buttons: dict[str, bool] = {}
 
         self._context = None
         self._socket = None
@@ -392,6 +395,11 @@ class PicoExpert:
             self._last_reading = reading
             return reading
 
+        # The rear control trigger is the dead-man switch for the complete
+        # teleoperation command, including the gripper. In particular, a
+        # front-trigger release after handing control back to the policy must
+        # not turn into a delayed open command.
+        close_pressed, open_pressed = self._gripper_state(data)
         moved, turned = self._motion_since_hold(position, rotation)
 
         self._last_reading = {
@@ -422,7 +430,17 @@ class PicoExpert:
                 raw_ts = data.get("timestamp_ns")
                 ts_ns = int(raw_ts) if isinstance(raw_ts, (int, float)) else None
                 now = time.time()
+                buttons = data.get("buttons", {})
+                if not isinstance(buttons, Mapping):
+                    buttons = {}
+                current_buttons = {
+                    str(name): bool(pressed) for name, pressed in buttons.items()
+                }
                 with self._lock:
+                    for name, pressed in current_buttons.items():
+                        if pressed and not self._previous_buttons.get(name, False):
+                            self._button_events.append(name)
+                    self._previous_buttons = current_buttons
                     self._latest_data = data
                     if ts_ns is None or ts_ns != self._last_timestamp_ns:
                         self._last_timestamp_ns = ts_ns
@@ -434,6 +452,17 @@ class PicoExpert:
                     break
                 logger.warning("Error receiving PICO data: %s", exc)
                 time.sleep(self.reconnect_interval_s)
+
+    def pop_button_presses(self) -> list[str]:
+        """Return rising-edge button presses since the previous poll.
+
+        The receiver runs faster than the environment loop, so short Pico
+        button taps are retained instead of being lost between ``env.step`` calls.
+        """
+        with self._lock:
+            presses = list(self._button_events)
+            self._button_events.clear()
+        return presses
 
     def _snapshot(self) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -596,6 +625,25 @@ class PicoExpert:
         if not name:
             return False
         return self._control_value(data, side, str(name)) >= float(threshold)
+
+    def _gripper_state(self, data: Mapping[str, Any]) -> tuple[bool, bool]:
+        """Read independent buttons unless trigger control is explicitly selected."""
+        if self.gripper_trigger:
+            close_pressed = self._control_pressed(
+                data, self.hand, self.gripper_trigger, self.gripper_close_threshold
+            )
+            # Trigger mode reserves the face buttons for episode control.
+            open_pressed = not close_pressed
+        else:
+            close_pressed = self._control_pressed(
+                data, self.hand, self.gripper_close_button, self.gripper_close_threshold
+            )
+            open_pressed = self._control_pressed(
+                data, self.hand, self.gripper_open_button, self.gripper_close_threshold
+            )
+        if self.gripper_invert:
+            close_pressed, open_pressed = open_pressed, close_pressed
+        return close_pressed, open_pressed
 
     def __del__(self) -> None:  # pragma: no cover - best effort cleanup
         try:
