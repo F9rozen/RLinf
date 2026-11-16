@@ -1,0 +1,12 @@
+# R2 PICO data collection on a robot control node.
+# The arms, grippers, chassis, and cameras are reached through the robot
+# image's ROS 2 Humble / RFrame stack. rclpy is not installed here.
+# CUDA torch, nvidia-* wheels, nvcomp, and torchcodec are not installed.
+pyzmq>=25
+evdev
+opencv-python
+pyyaml>=6.0
+hydra-core
+scipy
+gymnasium
+ray[default]

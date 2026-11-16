@@ -1,0 +1,137 @@
+# Pico teleoperation data collection for a Robbyant R2.
+#
+# Start the VR bridge first:
+#   bash start_pico_service.sh
+# Then, from the repo root:
+#   bash examples/embodiment/collect_data.sh realworld_r2_collect_data_pico
+#
+# Clicking the right thumbstick starts a take and, clicked again, saves it as
+# a success. Clicking the left thumbstick discards the take in progress (see
+# r2_episode below). Side grips move the arms, the
+# index triggers (or X/Y and A/B) operate the grippers, and the thumbsticks
+# drive the chassis. The arms stay where they are between takes. Each arm
+# follows its own controller, so one-handed takes can leave the other
+# controller on the desk.
+defaults:
+  - env/realworld_r2_joint@env.eval
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env:
+      node_group: r2
+      placement: 0
+  node_groups:
+    - label: r2
+      node_ranks: 0
+      hardware:
+        type: R2
+        configs:
+          - node_rank: 0
+            enable_base: true
+            end_effector_type: gripper
+            cameras: [head, wrist_left, wrist_right]
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: null
+    project_name: rlinf
+    experiment_name: r2-pico-collection
+    logger_backends: [tensorboard]
+  num_data_episodes: 20
+  record_task_description: true
+
+seed: 1234
+
+env:
+  group_name: EnvGroup
+  eval:
+    max_episode_steps: 10000
+    max_steps_per_rollout_epoch: 10000
+    auto_reset: false
+    ignore_terminations: false
+    teleop:
+      - {pico: {drives: left}}
+      - {pico: {drives: right}}
+    pico:
+      zmq_addr: ${oc.env:R2_PICO_ZMQ_ADDR,ipc:///tmp/vr_data.ipc}
+      control_trigger: grip
+      control_threshold: 0.85
+      gripper_trigger: trigger
+      gripper_close_threshold: 0.5
+      position_scale: 1.0
+      rotation_scale: 0.85
+      rotation_delta_frame: operator
+      ik_backtrack_attempts: 3
+      max_tick_s: 0.25
+      max_stale_s: 0.3
+      # Menu buttons start and discard takes, so yaw is calibrated once at start.
+      calibration:
+        button: ""
+        auto_calibrate_on_start: true
+        required: false
+      left:
+        gripper_close_button: X
+        gripper_open_button: Y
+      right:
+        gripper_close_button: A
+        gripper_open_button: B
+    # Episode control. Recording boundaries come from the thumbstick clicks:
+    #   right stick click (waiting)   -> start a take at the current pose
+    #   right stick click (recording) -> save the take as a success (LeRobot episode)
+    #   left stick click  (recording) -> discard the take, arms stay where they are
+    # The right menu key did not reach the publisher on this robot, and the
+    # stick clicks drive nothing else.
+    r2_episode:
+      # Button names as published by vr_data_publisher.py. They must differ
+      # and must not be a motion button (A/B/X/Y/grip/trigger).
+      record_button: right_axis_click
+      discard_button: left_axis_click
+      # Presses closer together than this count once, in seconds.
+      button_debounce_s: 0.2
+      # After a reset, keep teleoperating (not recorded) until record is pressed.
+      wait_for_record_button: true
+      # Also accept R (record) and X (discard) from the evdev keyboard named
+      # by RLINF_KEYBOARD_DEVICE.
+      keyboard_enabled: false
+      # Seconds between "take N recording: ..." progress lines; 0 turns them off.
+      progress_log_s: 2.0
+      # Log the control loop's peak timings once a second.
+      log_control_timing: false
+      # Each arm follows its own controller: a controller set down holds only
+      # its own arm and keeps the take going. False holds both arms and aborts
+      # the take whenever either controller is lost.
+      independent_arms: true
+      # Chassis speed at full thumbstick deflection: left stick drives
+      # forward/back (m/s) and strafes (m/s), right stick turns (rad/s).
+      base_max_vx: 0.25
+      base_max_vy: 0.20
+      base_max_wz: 0.45
+    override_cfg:
+      task_description: "R2 dual-arm manipulation"
+      step_frequency: 30.0
+      max_num_steps: 10000
+      manual_episode_control_only: true
+      reset_on_init: false
+      reset_on_episode: false
+      enable_camera_player: false
+      truncate_on_fault_recovery: true
+      joint_step_limits: [0.045, 0.045, 0.045, 0.045, 0.05, 0.05, 0.05]
+    data_collection:
+      enabled: true
+      save_dir: ${runner.logger.log_path}
+      export_format: lerobot_dataset
+      streaming: true
+      only_success: false
+      robot_type: r2
+      fps: 30

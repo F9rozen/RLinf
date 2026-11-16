@@ -169,7 +169,7 @@ else
         echo "       RUN bash requirements/install.sh ... --model <m> --env <e>). See"
         echo "       the add-install-docker-ci-e2e skill for the full stage pattern."
         echo "  NOTE: a few utility/real-robot targets intentionally have no image"
-        echo "        (e.g. dummy, d4rl, gim_arm, dosw1) — keep those out consciously."
+        echo "        (e.g. dummy, d4rl, gim_arm, dosw1, r2) — keep those out consciously."
     fi
 fi
 

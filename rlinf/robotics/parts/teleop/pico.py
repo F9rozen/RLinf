@@ -942,3 +942,38 @@ class HoldTogether:
             prefix = "" if entry.drives is None else f"{entry.drives}_"
             sample.info[f"{prefix}pico_active"] = False
         return sample
+
+
+class HoldEach:
+    """Hold only the PICO arm whose own controller stopped being current.
+
+    :class:`HoldTogether` for a robot whose arms are teleoperated on their own:
+    it drops an arm's solution that aged past ``max_tick_s`` or whose controller
+    stopped streaming while the other arms solved, but it holds that arm alone
+    at the joints measured this tick. The partner arm, the grippers, and any
+    other action channel keep their mapped values, so a controller set down on
+    the desk does not freeze the arm still in use.
+
+    Args:
+        entries: The entries whose devices are :class:`PicoJoint` arms.
+    """
+
+    def __init__(self, entries: Sequence[Any]) -> None:
+        self._entries = list(entries)
+
+    def __call__(self, sample: Any, context: Mapping[str, Any]) -> Any:
+        """Return ``sample`` with every arm that expired this tick held."""
+        now = time.monotonic()
+        measured = np.asarray(context["joint_positions"], dtype=np.float64).reshape(-1)
+        for entry in self._entries:
+            arm = entry.device
+            driving = arm.fault is None
+            arm._expire(now)
+            if not driving or arm.fault is None or sample.action is None:
+                continue
+            action = np.asarray(sample.action, dtype=np.float64).copy()
+            action[arm._joints] = measured[arm._joints]
+            sample.action = action
+            prefix = "" if entry.drives is None else f"{entry.drives}_"
+            sample.info[f"{prefix}pico_active"] = False
+        return sample

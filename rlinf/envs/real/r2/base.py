@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Optional
 
 import cv2
@@ -81,6 +83,15 @@ class R2EnvConfig:
 
     reset_on_init: bool = True
     """Whether construction moves the active arms to their reset pose."""
+
+    reset_on_episode: bool = True
+    """Whether each :meth:`R2Env.reset` moves the active arms to their reset pose."""
+
+    task_description: str = "reach a joint configuration"
+    """Language prompt written into collected episodes."""
+
+    manual_episode_control_only: bool = False
+    """Ignore the joint-target reward and the step limit, and let an operator end the episode."""
 
     joint_limit_low: np.ndarray = field(
         default_factory=lambda: np.tile(_DEFAULT_SINGLE_LIMIT_LOW, 2)
@@ -187,6 +198,13 @@ class R2EnvConfig:
         self.joint_step_limits = step_limits
         if not isinstance(self.ik, R2IKConfig):
             self.ik = R2IKConfig(**dict(self.ik))
+        if not isinstance(self.reset_on_episode, bool):
+            raise TypeError("reset_on_episode must be a bool.")
+        if not isinstance(self.manual_episode_control_only, bool):
+            raise TypeError("manual_episode_control_only must be a bool.")
+        if not str(self.task_description).strip():
+            raise ValueError("task_description must be nonempty.")
+        self.task_description = str(self.task_description)
 
 
 class R2Env(gym.Env):
@@ -263,6 +281,7 @@ class R2Env(gym.Env):
         self._has_measured_state = False
         self._joints = np.zeros(ARM_DOF * len(self._active_arms))
         self._waist_qpos: Optional[np.ndarray] = None
+        self._base_velocity_provider: Optional[Callable[[], np.ndarray]] = None
         self.robot: Optional[R2Robot] = None
         self._state_robot: Optional[PartGroup] = None
 
@@ -425,6 +444,30 @@ class R2Env(gym.Env):
             parts.append(ActionPart("base", 3, ActionKind.BASE_VELOCITY))
         return tuple(parts)
 
+    def episode_wrappers(self, cfg: Mapping[str, Any]) -> list[Any]:
+        """Return PICO record/discard control when the config asks for it.
+
+        Teleoperation without ``r2_episode`` stays a plain intervention loop.
+        Data collection sets the block so menu buttons start, discard, and end
+        a take.
+        """
+        if self.config.is_dummy or "r2_episode" not in cfg:
+            return []
+        from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
+
+        if not resolve_teleop_devices(
+            cfg, supported=self.TELEOP, default=self.TELEOP_DEFAULT
+        ):
+            return []
+        from .pico_episode import R2PicoEpisode, R2PicoEpisodeConfig
+
+        return [
+            partial(
+                R2PicoEpisode,
+                config=R2PicoEpisodeConfig(**dict(cfg.get("r2_episode", {}))),
+            )
+        ]
+
     def arm_kinematics(self, side: Optional[str] = None) -> R2KinematicsAdapter:
         """Build the 7-DoF FK/IK model of one R2 arm for PICO teleoperation."""
         resolved_side = (
@@ -455,14 +498,50 @@ class R2Env(gym.Env):
             ).reshape(-1)
         return self._waist_qpos
 
+    def attach_base_velocity(
+        self, provider: Optional[Callable[[], np.ndarray]]
+    ) -> None:
+        """Replace the action's chassis velocity with ``provider`` each tick.
+
+        PICO arm tracking fills the joint channels. The episode wrapper supplies
+        the thumbstick velocity through this hook so it is part of the command
+        that is actually sent.
+        """
+        self._base_velocity_provider = provider
+
     def step(self, action: np.ndarray) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Execute one step on the R2 robot."""
         start_time = time.monotonic()
+        observation, reward, terminated, truncated, info = self._execute(
+            action, count_episode=True
+        )
+        self._pace(start_time)
+        return observation, reward, terminated, truncated, info
+
+    def teleop_tick(self, action: np.ndarray) -> tuple[Any, dict[str, Any]]:
+        """Apply a teleoperation target without consuming an episode step."""
+        start_time = time.monotonic()
+        observation, _reward, _terminated, _truncated, info = self._execute(
+            action, count_episode=False
+        )
+        self._pace(start_time)
+        return observation, info
+
+    def _execute(
+        self, action: np.ndarray, *, count_episode: bool
+    ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        """Send one clipped command and optionally advance the episode."""
         action = np.clip(
             np.asarray(action, dtype=np.float32).reshape(-1),
             self.action_space.low,
             self.action_space.high,
         )
+        if self.hardware.enable_base and self._base_velocity_provider is not None:
+            velocity = np.asarray(
+                self._base_velocity_provider(), dtype=np.float32
+            ).reshape(3)
+            action = action.copy()
+            action[-3:] = np.clip(velocity, -1.0, 1.0)
 
         ee_moved = False
         if not self.config.is_dummy and self.robot is not None:
@@ -508,23 +587,34 @@ class R2Env(gym.Env):
         else:
             self._action_state = action.copy()
 
-        self._num_steps += 1
+        if count_episode:
+            self._num_steps += 1
         observation = self._get_observation()
-        reward = self._calc_step_reward(observation, ee_moved)
-
-        terminated = (
-            reward >= 1.0
-            and self._success_hold_counter >= self.config.success_hold_steps
-        )
-        truncated = self._num_steps >= self.config.max_num_steps
-        info: dict[str, Any] = {}
+        if count_episode and not self.config.manual_episode_control_only:
+            reward = self._calc_step_reward(observation, ee_moved)
+            terminated = (
+                reward >= 1.0
+                and self._success_hold_counter >= self.config.success_hold_steps
+            )
+            truncated = self._num_steps >= self.config.max_num_steps
+        else:
+            reward = 0.0
+            terminated = False
+            truncated = False
+        info: dict[str, Any] = {
+            "accepted_action": np.asarray(action, dtype=np.float32).copy()
+        }
         if not self.config.is_dummy and self.robot is not None:
             recovery_event = self.robot.consume_recovery_event()
             if recovery_event is not None:
                 info["robot_fault"] = recovery_event
-                if self.config.truncate_on_fault_recovery:
+                if self.config.truncate_on_fault_recovery and count_episode:
                     truncated = True
                     info["fault_truncated"] = True
+        return observation, reward, terminated, truncated, info
+
+    def _pace(self, start_time: float) -> None:
+        """Sleep out the remainder of the control period."""
         period = 1.0 / self.config.step_frequency
         cycle_start = (
             self._last_step_end
@@ -535,7 +625,6 @@ class R2Env(gym.Env):
         step_time = time.monotonic() - cycle_start
         time.sleep(max(0.0, period - step_time))
         self._last_step_end = time.monotonic()
-        return observation, reward, terminated, truncated, info
 
     def get_joint_positions(self) -> np.ndarray:
         """Return measured joints and end-effectors laid out in ``action_parts()`` order."""
@@ -553,6 +642,45 @@ class R2Env(gym.Env):
             "_action_state",
             np.zeros(self.action_space.shape, dtype=np.float32),
         ).copy()
+
+    def get_hold_action(self, fallback_action: Any = None) -> np.ndarray:
+        """Return the measured pose with the chassis commanded to stop."""
+        del fallback_action
+        action = self.get_joint_positions()
+        if self.hardware.enable_base and action.size >= 3:
+            action[-3:] = 0.0
+        return action
+
+    def will_reset_to_configured_qpos(
+        self, options: Optional[Mapping[str, Any]] = None
+    ) -> bool:
+        """Return whether the next reset commands :pyattr:`R2EnvConfig.reset_joint_qpos`."""
+        chosen = dict(options or {})
+        if bool(chosen.get("reset_qpos", False)):
+            return True
+        if bool(chosen.get("skip_reset", False)):
+            return False
+        return bool(self.config.reset_on_episode)
+
+    def emergency_hold(self) -> None:
+        """Stop the chassis and command the arms to stay at the measured pose."""
+        self._stop_base()
+        if self.config.is_dummy or self.robot is None:
+            return
+        try:
+            self._execute(self.get_hold_action(), count_episode=False)
+        except Exception:
+            self._logger.exception("Failed to hold the R2 arms")
+
+    def _stop_base(self) -> None:
+        """Zero the chassis velocity, ignoring a base that is not connected."""
+        if not self.hardware.enable_base or self.robot is None:
+            return
+        try:
+            arm = self.robot.child(self._active_arms[0]).child("arm")
+            arm.owner.stop_base()
+        except Exception:
+            self._logger.exception("Failed to stop the R2 base")
 
     @property
     def num_steps(self) -> int:
@@ -574,7 +702,8 @@ class R2Env(gym.Env):
             self._action_state = self._default_action_state()
             return self._get_observation(), {}
 
-        self.go_to_rest()
+        if self.will_reset_to_configured_qpos(options):
+            self.go_to_rest()
         if self.robot is not None:
             self.robot.consume_recovery_event()
         return self._get_observation(), {}
@@ -724,7 +853,8 @@ class R2Env(gym.Env):
         return frames
 
     def close(self) -> None:
-        """Release cameras and disconnect the R2 robot."""
+        """Stop the chassis, release cameras, and disconnect the R2 robot."""
+        self._stop_base()
         if hasattr(self, "_cameras"):
             self._close_cameras()
         if hasattr(self, "camera_player"):

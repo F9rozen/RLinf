@@ -130,6 +130,25 @@ Inspect the outputs:
        --dataset-path logs/{timestamp}/lerobot_dataset/rank_0/id_0 \
        --output-dir logs/{timestamp}/lerobot_visualized
 
+R2 PICO collection
+------------------
+
+``examples/embodiment/config/realworld_r2_collect_data_pico.yaml`` records a Robbyant R2 from two PICO controllers. Install the collection environment from the repository root. When the robot image provides ``/opt/py310``, the installer reuses it so ROS 2 Humble ``rclpy`` stays importable. A control node gets CPU PyTorch only, not the CUDA or ``nvidia-*`` packages:
+
+.. code-block:: bash
+
+   bash requirements/install.sh embodied --env r2
+   source .venv/bin/activate
+
+Start the VR bridge, then the collector:
+
+.. code-block:: bash
+
+   bash start_pico_service.sh
+   bash examples/embodiment/collect_data.sh realworld_r2_collect_data_pico
+
+The right menu button starts a take and, pressed again, saves it as a success. The left menu button discards the take. Side grips move the arms, the index triggers or X/Y and A/B operate the grippers, the left stick translates the chassis, and the right stick turns it. Headset yaw is calibrated once at startup. The arms stay where they are between takes. Frames come from the head and both wrist cameras, with ``head`` as the main view, and stream into ``lerobot_dataset``. The run exits after ``runner.num_data_episodes`` successes.
+
 Data format details
 -------------------
 

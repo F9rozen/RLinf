@@ -356,7 +356,13 @@ class DataCollector(Worker):
             next_obs, reward, terminated, truncated, info = self.env.step(action)
             kb_event, kb_phase, record_reset, pre_record = self._recording_signals(info)
             if kb_event:
-                self.log_info(f"[keyboard] {kb_event}")
+                # end_success reports the new total on the Success line below.
+                progress = (
+                    ""
+                    if kb_event == "end_success"
+                    else f" Total success: {success_cnt}/{self.num_data_episodes}"
+                )
+                self.log_info(f"[keyboard] {kb_event}.{progress}")
             if "intervene_action" in info:
                 action = info["intervene_action"]
 

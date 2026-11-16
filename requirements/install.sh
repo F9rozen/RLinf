@@ -119,7 +119,7 @@ NO_INSTALL_RLINF_CMD="--no-install-project"
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm")
 SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "dreamzero" "fastwam" "cosmos3" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
-SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "habitat" "opensora" "wan" "genesis" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "dosw1" "gim_arm" "so101" "piper" "yam" "dummy" "polaris")
+SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "habitat" "opensora" "wan" "genesis" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "dosw1" "gim_arm" "so101" "piper" "yam" "r2" "dummy" "polaris")
 
 #=======================Utility Functions=======================
 
@@ -1867,7 +1867,7 @@ EOF
             # Create new venv
             install_uv
             ensure_uv_python
-            uv venv "$VENV_DIR" --python "$PYTHON_VERSION" "${venv_args[@]}"
+            uv venv "$VENV_DIR" --python "${UV_PYTHON:-$PYTHON_VERSION}" "${venv_args[@]}"
             # shellcheck disable=SC1090
             source "$VENV_DIR/bin/activate"
         elif [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 1 ] \
@@ -1878,7 +1878,7 @@ EOF
 
             install_uv
             ensure_uv_python
-            uv venv "$VENV_DIR" --python "$PYTHON_VERSION" "${venv_args[@]}"
+            uv venv "$VENV_DIR" --python "${UV_PYTHON:-$PYTHON_VERSION}" "${venv_args[@]}"
             # shellcheck disable=SC1090
             source "$VENV_DIR/bin/activate"
         else
@@ -1889,12 +1889,18 @@ EOF
         # Create new venv
         install_uv
         ensure_uv_python
-        uv venv "$VENV_DIR" --python "$PYTHON_VERSION" "${venv_args[@]}"
+        uv venv "$VENV_DIR" --python "${UV_PYTHON:-$PYTHON_VERSION}" "${venv_args[@]}"
         # shellcheck disable=SC1090
         source "$VENV_DIR/bin/activate"
     fi
     if [ -n "$PLATFORM_VENV_HOOK" ]; then
         "$PLATFORM_VENV_HOOK"
+    fi
+    # R2 collection does not use the project pin torch==*+cu*, which pulls the
+    # NVIDIA CUDA wheels. install_r2_env installs a CPU torch instead.
+    if [ "$ENV_NAME" = "r2" ]; then
+        echo "[install.sh] r2: skipping uv sync so the CUDA torch pin is not installed."
+        return 0
     fi
     uv sync --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
 }
@@ -3159,6 +3165,11 @@ install_env_only() {
     if [ "$ENV_NAME" = "d4rl" ]; then
         PYTHON_VERSION="3.10"
     fi
+    if [ "$ENV_NAME" = "r2" ]; then
+        # The robot image's rclpy is built for Python 3.10. Reuse that
+        # interpreter when it is present so the venv can import it.
+        prepare_r2_python
+    fi
     create_and_sync_venv
     SKIP_ROS=${SKIP_ROS:-0}
     # A robot host trains in its env venv, so it takes the same embodied extra,
@@ -3210,6 +3221,9 @@ install_env_only() {
             ;;
         yam)
             install_yam_env
+            ;;
+        r2)
+            install_r2_env
             ;;
         polaris)
             install_polaris_env
@@ -3845,6 +3859,147 @@ install_yam_env() {
         -r "$SCRIPT_DIR/embodied/envs/yam.txt" "$@"
     install_lerobot "$@"
     use_opencv_gui_wheel
+}
+
+# R2 PICO collection runs on the robot image. ROS 2 Humble there is Python 3.10,
+# under /opt/py310 when the image provides it. A managed 3.11 venv cannot import
+# that rclpy. The collector only moves CPU tensors, so this env does not install
+# CUDA torch, nvidia-* wheels, nvcomp, or torchcodec. No Docker image: same
+# real-robot exception as dosw1 and yam.
+prepare_r2_python() {
+    export UV_TORCH_BACKEND=cpu
+    PLATFORM_TORCH_INDEX=""
+    PLATFORM_TORCH_STR=""
+    PLATFORM_TORCH_PACKAGES=()
+    PLATFORM_UV_SYNC_ARGS=()
+    PLATFORM_VENV_EXPORTS=()
+    PLATFORM_FLASH_ATTN_INSTALL=0
+    echo "[install.sh] r2: control node; NVIDIA/CUDA packages are not installed."
+
+    if [ "$USER_SET_PYTHON" -eq 0 ] && [ -x /opt/py310/bin/python3.10 ]; then
+        PYTHON_VERSION="$(/opt/py310/bin/python3.10 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
+        export UV_PYTHON=/opt/py310/bin/python3.10
+        export UV_PYTHON_PREFERENCE="${UV_PYTHON_PREFERENCE:-only-system}"
+        PLATFORM_SYSTEM_SITE_PACKAGES=1
+        echo "[install.sh] r2: reusing /opt/py310 (Python ${PYTHON_VERSION}) so the robot's ROS 2 packages stay importable."
+        return 0
+    fi
+    if [ "$USER_SET_PYTHON" -eq 0 ]; then
+        PYTHON_VERSION="3.10.14"
+        echo "[install.sh] r2: no /opt/py310; creating Python ${PYTHON_VERSION} for ROS 2 Humble. Pass --python to override."
+    elif [[ "$PYTHON_VERSION" != 3.10* ]]; then
+        echo "[install.sh] WARNING: R2 rclpy on the robot image is Python 3.10; --python ${PYTHON_VERSION} will not import it." >&2
+    fi
+}
+
+install_r2_env() {
+    install_r2_cpu_torch
+    uv pip install -r "$SCRIPT_DIR/embodied/envs/r2.txt"
+    local torch_constraint=""
+    torch_constraint="$(mktemp)"
+    python - <<'PY' > "$torch_constraint"
+import importlib.metadata as metadata
+
+for name in ("torch", "torchvision"):
+    print(f"{name}=={metadata.version(name)}")
+PY
+    # Keep the CPU builds. A CUDA extra index would replace them with nvidia-* wheels.
+    PLATFORM_TORCH_INDEX=""
+    install_lerobot -c "$torch_constraint"
+    rm -f "$torch_constraint"
+    use_opencv_gui_wheel
+    write_r2_image_pth
+    write_r2_activate_hook
+}
+
+# rframe and the R2 message packages live in the robot image, not on PyPI.
+r2_image_python_paths() {
+    local user_site="" p
+    user_site="$(python -c 'import site; print(site.getusersitepackages())' 2>/dev/null || true)"
+    # The image copy of rframe predates ros2_qos. Prefer a newer binding when
+    # the robot already has one; otherwise fall back to the image package.
+    if [ -n "$user_site" ] && grep -q "ros2_qos" "$user_site/rframe/channel.py" 2>/dev/null; then
+        printf '%s\n' "$user_site"
+    elif [ -d /opt/robby/robby-os-agent/lib/python3/dist-packages/rframe ]; then
+        printf '%s\n' /opt/robby/robby-os-agent/lib/python3/dist-packages
+    fi
+    for p in \
+        /opt/robby/r-types/lib/python3.10/site-packages \
+        /opt/robby/r-types-vendors/lib/python3.10/site-packages
+    do
+        if [ -d "$p" ]; then
+            printf '%s\n' "$p"
+        fi
+    done
+}
+
+write_r2_image_pth() {
+    local py_mm sp pth
+    py_mm="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+    sp="$VENV_DIR/lib/python${py_mm}/site-packages"
+    mkdir -p "$sp"
+    pth="$sp/r2_robot_image.pth"
+    r2_image_python_paths > "$pth"
+    if [ -f /opt/robbyant/dynamic_participant.xml ]; then
+        echo 'import os; os.environ.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", "/opt/robbyant/dynamic_participant.xml")' >> "$pth"
+    fi
+    if [ ! -s "$pth" ]; then
+        echo "[r2] WARNING: robot image Python packages were not found (rframe, r-types)." >&2
+    fi
+}
+
+install_r2_cpu_torch() {
+    local index="https://download.pytorch.org/whl/cpu"
+    if [ "$USE_MIRRORS" -eq 1 ]; then
+        index="https://mirrors.tencent.com/pytorch-wheels/whl/cpu"
+    fi
+    echo "[install.sh] r2: installing CPU torch from ${index}."
+    uv pip install torch torchvision --index-url "$index"
+}
+
+write_r2_activate_hook() {
+    local activate="$VENV_DIR/bin/activate"
+    local py_mm image_pythonpath
+    py_mm="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+    image_pythonpath="$(r2_image_python_paths | paste -sd: -)"
+    if grep -q "R2 collection uses the robot image" "$activate" 2>/dev/null; then
+        return 0
+    fi
+    cat >> "$activate" <<EOF
+
+# R2 collection uses the robot image's ROS 2 Humble and RFrame messages.
+# Keep this venv's interpreter ahead of /opt/py310/bin.
+if [ -f /opt/ros/humble/setup.bash ]; then
+    _r2_venv_path="\$PATH"
+    _r2_venv_pythonpath="\$PYTHONPATH"
+    case \$- in
+        *u*) _r2_nounset=1 ;;
+        *) _r2_nounset=0 ;;
+    esac
+    set +u
+    source /opt/ros/humble/setup.bash
+    for _r2_setup in /opt/robby/r-types-vendors/setup.bash /opt/robby/r-types/setup.bash; do
+        if [ -f "\$_r2_setup" ]; then
+            source "\$_r2_setup"
+        fi
+    done
+    if [ "\$_r2_nounset" -eq 1 ]; then
+        set -u
+    fi
+    unset PYTHONNOUSERSITE RMW_IMPLEMENTATION ROS_DOMAIN_ID _r2_nounset
+    export PATH="\$_r2_venv_path"
+    _r2_image_pythonpath="${image_pythonpath}"
+    export PYTHONPATH="\${VIRTUAL_ENV}/lib/python${py_mm}/site-packages\${_r2_image_pythonpath:+:\$_r2_image_pythonpath}\${_r2_venv_pythonpath:+:\$_r2_venv_pythonpath}\${PYTHONPATH:+:\$PYTHONPATH}"
+    unset _r2_venv_path _r2_venv_pythonpath _r2_setup
+fi
+if [ -f /opt/robbyant/dynamic_participant.xml ]; then
+    export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/robbyant/dynamic_participant.xml
+fi
+EOF
+    if [ ! -f /opt/ros/humble/setup.bash ]; then
+        echo "[r2] WARNING: /opt/ros/humble/setup.bash was not found." >&2
+        echo "[r2] WARNING: Collection packages are installed, but driving an R2 needs the robot image's ROS 2 Humble." >&2
+    fi
 }
 
 install_habitat_env() {

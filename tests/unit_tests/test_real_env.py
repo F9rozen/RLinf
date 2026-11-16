@@ -5212,3 +5212,218 @@ def test_r2_env_on_hardware_uses_the_measured_waist_and_refuses_a_failed_reset()
                 env.reset()
         finally:
             env.close()
+
+
+def test_r2_pico_episode_marks_takes_and_drives_the_base():
+    """Menu buttons start and discard a take, and the left stick drives the chassis.
+
+    Joint-target success and the step limit stay out of the way while the
+    operator owns the episode.
+    """
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.envs.real.r2.pico_episode import R2PicoEpisode
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.transports import pico as transport
+
+    with mocked_sdks():
+        raw = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "max_num_steps": 1,
+                "manual_episode_control_only": True,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(node_rank=0, enable_base=True, cameras=[])),
+            env_idx=0,
+        )
+        moved_home = {"count": 0}
+        original_home = raw.go_to_rest
+
+        def _counting_home() -> None:
+            moved_home["count"] += 1
+            original_home()
+
+        raw.go_to_rest = _counting_home
+        env = build_stack(
+            raw,
+            {
+                "no_gripper": False,
+                "teleop": [
+                    {"pico": {"drives": "left"}},
+                    {"pico": {"drives": "right"}},
+                ],
+                "pico": {"zmq_addr": "tcp://x:1"},
+                "r2_episode": {
+                    "wait_for_record_button": False,
+                    "button_debounce_s": 0.0,
+                },
+            },
+        )
+        zmq = transport.zmq
+        episode = env
+        while not isinstance(episode, R2PicoEpisode):
+            episode = episode.env
+        messages = []
+
+        class _Recorder:
+            def _log(self, msg, *args, **_kwargs):
+                messages.append(msg % args)
+
+            info = warning = exception = _log
+
+        episode._logger = _Recorder()
+
+        def tick(frame: str):
+            zmq.frame = frame
+            time.sleep(0.05)
+            return env.step(np.zeros(env.action_space.shape, dtype=np.float32))
+
+        try:
+            zmq.frame = pico_packet()
+            env.reset()
+            assert moved_home["count"] == 0
+            measured = np.asarray(
+                raw._get_observation()["state"]["arm_joint_position"], dtype=np.float64
+            )
+            raw.config.target_joint_qpos = measured.tolist()
+
+            _obs, reward, terminated, truncated, info = tick(pico_packet())
+            assert info["pico_fault"] is None
+            assert info["keyboard_phase"] == "pre"
+            assert reward == 0.0
+            assert terminated is False
+            assert truncated is False
+
+            info = tick(pico_packet({"right_menu_button": True}))[-1]
+            assert info["keyboard_event"] == "start"
+            assert info["keyboard_phase"] == "rec"
+            assert info["record_reset"] is True
+
+            info = tick(pico_packet(left={"axis": [0.0, 0.9]}))[-1]
+            assert info["keyboard_phase"] == "rec"
+            assert float(info["accepted_action"][-3]) > 0.05
+            assert float(info["intervene_action"][-3]) > 0.05
+
+            info = tick(pico_packet({"left_menu_button": True}))[-1]
+            assert info["episode_discarded"] is True
+            assert info["keyboard_event"] == "abort"
+            assert info["keyboard_phase"] == "pre"
+
+            tick(pico_packet())
+            assert (
+                tick(pico_packet({"right_menu_button": True}))[-1]["keyboard_event"]
+                == "start"
+            )
+            tick(pico_packet())
+            _obs, reward, terminated, _truncated, info = tick(
+                pico_packet({"right_menu_button": True})
+            )
+            assert info["keyboard_event"] == "end_success"
+            assert info["manual_done"] is True
+            assert reward == 1.0
+            assert terminated is True
+            assert messages[0].startswith("R2 PICO teleop ready (left, right)")
+            messages = [m for m in messages if "teleop" not in m]
+            assert [m.split(":")[0] for m in messages] == [
+                "R2 PICO take 1 recording",
+                "R2 PICO take 1 dropped after "
+                + messages[1].split("dropped after ")[1].split(":")[0],
+                "R2 PICO ready",
+                "R2 PICO take 2 recording",
+                "R2 PICO take 2 saved",
+            ]
+            assert messages[1].endswith("discarded by operator.")
+            assert "start take 2" in messages[2]
+            assert messages[4].endswith("frames.")
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize("independent_arms", [True, False])
+def test_r2_pico_episode_records_while_one_controller_is_down(independent_arms):
+    """A controller set down holds only its own arm when the arms are independent.
+
+    The take starts and keeps recording on the other controller. Once no
+    controller streams, the take is aborted either way.
+    """
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.transports import pico as transport
+
+    down = {"orientation": [0.0, 0.0, 0.0, 0.0]}
+    with mocked_sdks():
+        raw = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "max_num_steps": 1,
+                "manual_episode_control_only": True,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(node_rank=0, enable_base=True, cameras=[])),
+            env_idx=0,
+        )
+        env = build_stack(
+            raw,
+            {
+                "no_gripper": False,
+                "teleop": [
+                    {"pico": {"drives": "left"}},
+                    {"pico": {"drives": "right"}},
+                ],
+                "pico": {"zmq_addr": "tcp://x:1"},
+                "r2_episode": {
+                    "wait_for_record_button": False,
+                    "button_debounce_s": 0.0,
+                    "independent_arms": independent_arms,
+                },
+            },
+        )
+        zmq = transport.zmq
+
+        def tick(frame: str):
+            zmq.frame = frame
+            time.sleep(0.05)
+            return env.step(np.zeros(env.action_space.shape, dtype=np.float32))
+
+        try:
+            zmq.frame = pico_packet(left=down)
+            env.reset()
+            tick(pico_packet(left=down))
+            info = tick(pico_packet({"right_menu_button": True}, left=down))[-1]
+            if not independent_arms:
+                assert info["pico_fault"] == "left:unavailable"
+                assert info["keyboard_phase"] == "pre"
+                return
+            assert info["pico_fault"] is None
+            assert info["keyboard_event"] == "start"
+
+            info = tick(pico_packet(left=down))[-1]
+            assert info["keyboard_phase"] == "rec"
+            assert info["pico_fault"] is None
+
+            info = tick(pico_packet(left=down, right=down))[-1]
+            assert info["pico_fault"] is not None
+            assert info["keyboard_event"] == "abort"
+            assert info["keyboard_phase"] == "pre"
+        finally:
+            env.close()

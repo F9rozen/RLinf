@@ -120,6 +120,25 @@
        --dataset-path logs/{timestamp}/lerobot_dataset/rank_0/id_0 \
        --output-dir logs/{timestamp}/lerobot_visualized
 
+R2 的 PICO 数采
+------------
+
+``examples/embodiment/config/realworld_r2_collect_data_pico.yaml`` 用双手柄采集 Robbyant R2。在仓库根目录安装采集环境。机器人镜像上有 ``/opt/py310`` 时，安装会复用它，以便导入 ROS 2 Humble 的 ``rclpy``。控制节点只装 CPU 版 PyTorch，不装 CUDA 和 ``nvidia-*`` 包：
+
+.. code-block:: bash
+
+   bash requirements/install.sh embodied --env r2
+   source .venv/bin/activate
+
+先启动 VR 桥，再启动采集器：
+
+.. code-block:: bash
+
+   bash start_pico_service.sh
+   bash examples/embodiment/collect_data.sh realworld_r2_collect_data_pico
+
+右手柄菜单键开始一条，再按一次记为成功；左手柄菜单键丢弃当前条。侧握把移动对应手臂，食指扳机或 X/Y、A/B 控制夹爪，左摇杆平移底盘，右摇杆转向。头显朝向在启动时标定一次，菜单键不再改标定。两条之间机械臂停在当前位置。图像是头相机和两腕相机，主视角为 ``head``，流式写入 ``lerobot_dataset``。成功条数达到 ``runner.num_data_episodes`` 后退出。
+
 数据格式细节
 ------------
 
