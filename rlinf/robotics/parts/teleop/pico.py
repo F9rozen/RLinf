@@ -678,15 +678,17 @@ class PicoJoint(Pico):
         buttons_act = self.gripper_while_idle or (
             reading.get("held", False) and self._fault is None
         )
+        # A trigger-only gripper reports open on every released tick, so only
+        # a change of target counts as the operator driving the gripper.
         grip_changed = False
         if not buttons_act:
             self._grip = grip
         elif reading.get("grip_close", False):
+            grip_changed = self._grip != 0.0
             self._grip = 0.0
-            grip_changed = True
         elif reading.get("grip_open", False):
+            grip_changed = self._grip != 1.0
             self._grip = 1.0
-            grip_changed = True
 
         # A stale link reports the idle defaults, which say nothing about the
         # grip, so only a live reading counts as a release.

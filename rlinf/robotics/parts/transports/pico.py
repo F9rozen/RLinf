@@ -102,11 +102,13 @@ class PicoExpert:
         control_trigger: str = "grip",
         control_threshold: float = 0.9,
         # An analog control that closes the gripper while squeezed and opens it
-        # on release; off unless a config names one, such as "trigger".
+        # on release; off unless a config names one, such as "trigger". With
+        # it set, the face buttons stay free for episode control unless a
+        # config names gripper buttons explicitly.
         gripper_trigger: Optional[str] = None,
         gripper_close_threshold: float = 0.5,
-        gripper_close_button: str = "A",
-        gripper_open_button: str = "B",
+        gripper_close_button: Optional[str] = None,
+        gripper_open_button: Optional[str] = None,
         gripper_invert: bool = False,
         position_scale: float = 1.0,
         rotation_scale: float = 1.0,
@@ -135,8 +137,21 @@ class PicoExpert:
         self.control_threshold = float(control_threshold)
         self.gripper_trigger = gripper_trigger
         self.gripper_close_threshold = float(gripper_close_threshold)
-        self.gripper_close_button = gripper_close_button
-        self.gripper_open_button = gripper_open_button
+        # Trigger plus explicit buttons: either closes, a button or the trigger
+        # release opens. Trigger alone: the gripper follows the trigger.
+        self._trigger_with_buttons = bool(gripper_trigger) and (
+            gripper_close_button is not None or gripper_open_button is not None
+        )
+        if gripper_trigger and not self._trigger_with_buttons:
+            self.gripper_close_button = self.gripper_open_button = None
+        else:
+            self.gripper_close_button = (
+                "A" if gripper_close_button is None else gripper_close_button
+            )
+            self.gripper_open_button = (
+                "B" if gripper_open_button is None else gripper_open_button
+            )
+        self._prev_gripper_trigger_closed = False
         self.gripper_invert = bool(gripper_invert)
         self.position_scale = float(position_scale)
         self.rotation_scale = float(rotation_scale)
@@ -198,7 +213,6 @@ class PicoExpert:
         self._grip_epoch = 0
         self._ref_controller_pos: Optional[np.ndarray] = None
         self._ref_controller_rot: Optional[R] = None
-        self._prev_gripper_trigger_closed = False
         self._last_reading: dict[str, Any] = {}
 
         self._calibrated = False
@@ -304,23 +318,10 @@ class PicoExpert:
             axis = np.zeros(2, dtype=np.float64)
         trigger_val = float(controller.get("trigger", 0.0))
 
-        close_pressed = self._control_pressed(
-            data, self.hand, self.gripper_close_button, self.gripper_close_threshold
-        )
-        open_pressed = self._control_pressed(
-            data, self.hand, self.gripper_open_button, self.gripper_close_threshold
-        )
-        if self.gripper_trigger:
-            trig_closed = self._control_pressed(
-                data, self.hand, self.gripper_trigger, self.gripper_close_threshold
-            )
-            if trig_closed:
-                close_pressed = True
-            elif self._prev_gripper_trigger_closed:
-                open_pressed = True
-            self._prev_gripper_trigger_closed = trig_closed
-        if self.gripper_invert:
-            close_pressed, open_pressed = open_pressed, close_pressed
+        # Idle readings carry the gripper too. The rear grip stays the dead-man
+        # switch for PicoTcp, which reads the gripper only while it is held, so
+        # a front-trigger release after handing back control is not an open.
+        close_pressed, open_pressed = self._gripper_state(data)
 
         self._maybe_update_calibration(data)
         control_value = self._control_value(data, self.hand, self.control_trigger)
@@ -395,11 +396,6 @@ class PicoExpert:
             self._last_reading = reading
             return reading
 
-        # The rear control trigger is the dead-man switch for the complete
-        # teleoperation command, including the gripper. In particular, a
-        # front-trigger release after handing control back to the policy must
-        # not turn into a delayed open command.
-        close_pressed, open_pressed = self._gripper_state(data)
         moved, turned = self._motion_since_hold(position, rotation)
 
         self._last_reading = {
@@ -627,8 +623,21 @@ class PicoExpert:
         return self._control_value(data, side, str(name)) >= float(threshold)
 
     def _gripper_state(self, data: Mapping[str, Any]) -> tuple[bool, bool]:
-        """Read independent buttons unless trigger control is explicitly selected."""
-        if self.gripper_trigger:
+        """Return the close and open commands this reading carries."""
+        if self._trigger_with_buttons:
+            trigger_closed = self._control_pressed(
+                data, self.hand, self.gripper_trigger, self.gripper_close_threshold
+            )
+            close_pressed = trigger_closed or self._control_pressed(
+                data, self.hand, self.gripper_close_button, self.gripper_close_threshold
+            )
+            # Only the trigger's release opens, so a button-closed gripper
+            # stays shut while the trigger rests.
+            open_pressed = self._control_pressed(
+                data, self.hand, self.gripper_open_button, self.gripper_close_threshold
+            ) or (self._prev_gripper_trigger_closed and not trigger_closed)
+            self._prev_gripper_trigger_closed = trigger_closed
+        elif self.gripper_trigger:
             close_pressed = self._control_pressed(
                 data, self.hand, self.gripper_trigger, self.gripper_close_threshold
             )
