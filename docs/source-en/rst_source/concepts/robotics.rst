@@ -179,8 +179,9 @@ jerks, stutter, or a controller that drops out of streaming mode:
    and right-arm methods one after another runs two separate trajectories back
    to back.
 
-The connection layer handles all three, so task code does not need its own
-interpolation loop.
+A connection that streams joint setpoints handles all three, so task code does
+not need its own interpolation loop. The R2 connection is the one that does so
+today; on other robots, each command still goes straight to the driver.
 
 Stream Setpoints from a Fixed-Rate Loop
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -226,10 +227,11 @@ with more inertia. The R2 connection streams at 100 Hz, allows the arms
 
    hardware:
      type: R2
-     config:
-       motion_profile:
-         max_joint_velocity: 1.5
-         max_joint_acceleration: 15.0
+     configs:
+       - node_rank: 1
+         motion_profile:
+           max_joint_velocity: 1.5
+           max_joint_acceleration: 15.0
 
 A driver for another robot gets the same behavior by owning a ``JointStream``
 from ``rlinf.robotics.parts.motion`` rather than writing its own loop. It hands
@@ -238,7 +240,12 @@ measured joints, one that reports a latched fault from memory, one that returns
 the per-joint limits, and one that returns the connection's ``MotionProfile``.
 Its commands then call ``track()`` with a new goal, or ``move()`` for a timed
 move, and ``hold()`` after recovering a fault, so the next command starts again
-from the measured joints instead of jumping back to a stale target.
+from the measured joints instead of jumping back to a stale target. To stop a
+motion early, for example when an operator or a planner cancels it, ``brake()``
+ends any running move and keeps streaming while the joints decelerate within
+their acceleration limit, so the arm stops smoothly instead of halting at the
+last setpoint sent. ``R2Connection.hold()`` uses it, can be called from another
+thread while a move runs, and also ends a chassis pulse.
 
 Combine Multi-Part Commands on a Shared Connection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -267,18 +274,20 @@ Because the calls inside the block return before anything moves, read
    if not batch.ok:
        raise RuntimeError(f"Reset did not finish: {robot.diagnose().error_message}")
 
-During the normal ``step`` loop, ``robot.send_action({...})`` automatically
-batches commands across every connection involved, so multi-part ``policy``
-actions are always combined. You only need ``with robot.batch_commands():`` when
-calling methods such as ``reset_joint()`` across multiple parts during setup or
-reset.
+During the normal ``step`` loop, ``robot.send_action({...})`` opens a batch on
+every connection involved, so on a connection that merges commands (R2 today),
+multi-part ``policy`` actions are always combined. You only need
+``with robot.batch_commands():`` when calling methods such as ``reset_joint()``
+across multiple parts during setup or reset.
 
 Diagnose and Recover from Hardware Faults
 -----------------------------------------
 
 Motion smoothing prevents software-induced jumps, but physical collisions or
 joint limits can still trigger hardware protection during a run, disabling motor
-drives or dropping the controller out of streaming mode. You can call
+drives or dropping the controller out of streaming mode. The R2 driver detects
+and recovers from these faults today; other robots report a healthy connection
+and ignore the fault-recovery settings. You can call
 ``diagnose()`` to inspect health and ``recover()`` to clear faults on the
 ``Robot`` (or any part), or keep automatic recovery enabled so the connection
 checks and recovers before sending each command:
@@ -329,10 +338,11 @@ configured in the hardware YAML or at runtime via
 
    hardware:
      type: R2
-     config:
-       enable_fault_recovery: true
-       max_recovery_attempts: 3
-       recovery_cooldown_window: 10.0
+     configs:
+       - node_rank: 1
+         enable_fault_recovery: true
+         max_recovery_attempts: 3
+         recovery_cooldown_window: 10.0
 
 Recover by Severity Without Position Jumps
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -450,9 +460,9 @@ Robot parts read sensors and drive actuators, while the task environment
 - **Truncating fault-interrupted episodes**: in teleoperation or standalone
   evaluation, control can continue right after a 50–300 ms automatic recovery.
   In RL data collection, however, that pause breaks the transition continuity of
-  the current ``step``. At the end of each ``step``, the ``env`` calls
+  the current ``step``. At the end of each ``step``, the R2 ``env`` calls
   ``robot.consume_recovery_event()``, records any fault details in
-  ``info["robot_fault"]``, and when ``truncate_on_fault_recovery`` is enabled,
+  ``info["robot_fault"]``, and when its ``truncate_on_fault_recovery`` is enabled,
   marks the ``step`` with ``truncated=True`` so the rollout runner ends the
   interrupted ``episode`` and resets the robot.
 

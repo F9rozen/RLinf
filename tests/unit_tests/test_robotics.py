@@ -17,22 +17,28 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
+import io
 import os
 import pickle
 import re
 import runpy
 import subprocess
 import sys
+import threading
 import time
+import unittest
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Optional, cast
+from unittest import mock
 
 import numpy as np
 import pytest
+from robot_mocks.lekiwi import FakeKeyboard, FakeKeySource, FakeWheelBus
 from scipy.spatial.transform import Rotation as R
 
 import rlinf.robotics.robots.franka as franka_module
@@ -48,6 +54,7 @@ from rlinf.robotics import (
     FrankaRobot,
     GimArmConfig,
     LegacyObservationAdapter,
+    LeKiwiConfig,
     MethodArm,
     MethodEndEffector,
     PartGroup,
@@ -68,7 +75,13 @@ from rlinf.robotics.parts.arms import (
     Turtle2Connection,
 )
 from rlinf.robotics.parts.arms.franka import FrankaRobotState
+from rlinf.robotics.parts.cameras.uvc import UVCCamera
 from rlinf.robotics.parts.end_effectors import BaseHand
+from rlinf.robotics.parts.mobility.lekiwi import (
+    body_to_wheel_raw,
+    limit_wheel_raw,
+    start_velocity_mode,
+)
 from rlinf.scheduler import Worker
 from rlinf.scheduler.hardware import (
     Hardware,
@@ -86,6 +99,16 @@ from rlinf.utils.rot6d import (
     rot6d_to_quat_xyzw,
     se3_body_compose,
     se3_body_delta,
+)
+from toolkits.realworld_check.test_lekiwi_env import (
+    KeyboardControl,
+    SocketKeySource,
+    parse_args,
+    pick_device,
+    report,
+    run_receiver,
+    run_teleoperation,
+    spin_each_wheel,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -413,6 +436,18 @@ def test_robot_auto_config_supports_pep604_optional(monkeypatch):
     assert RobotAutoConfig.resolve([config])[0].port == 5000
 
 
+def test_robot_auto_config_reads_disable_validate_for_created_robots(monkeypatch):
+    from rlinf.robotics import FrankaConfig
+
+    monkeypatch.setenv("ROBOT_IP", "10.0.0.2,10.0.0.3")
+    monkeypatch.setenv("DISABLE_VALIDATE", "true,true")
+
+    configs = RobotAutoConfig.resolve([], config_cls=FrankaConfig, node_rank=0)
+
+    assert [c.robot_ip for c in configs] == ["10.0.0.2", "10.0.0.3"]
+    assert [c.disable_validate for c in configs] == [True, True]
+
+
 def test_namespaces_follow_the_composition():
     robot = Robot(arm=PartGroup(arm=FakeControllablePart("arm", [])))
     robot.connect()
@@ -483,6 +518,7 @@ def test_all_builtin_configs_construct_from_a_node_rank_alone():
     configs = [
         GimArmConfig(node_rank=0),
         DOSW1RobotConfig(node_rank=0),
+        LeKiwiConfig(node_rank=0),
         Turtle2Config(node_rank=0),
     ]
 
@@ -1419,7 +1455,7 @@ def test_declaring_cameras_needs_no_config_class():
     assert not declared["scene"].is_connected, "declaring a camera must not open it"
     assert Camera.declare(None) == {}
     # Backend resolution uses the category registry.
-    assert set(BaseCamera.backends()) >= {"realsense", "zed", "lumos"}
+    assert set(BaseCamera.backends()) >= {"realsense", "zed", "lumos", "uvc"}
     with pytest.raises(ValueError, match="Unsupported BaseCamera backend"):
         BaseCamera.backend("no-such-camera")
 
@@ -2928,8 +2964,47 @@ def test_a_dropped_pico_holds_its_arm_until_the_grip_is_released():
             assert pico.fault is None
             reading = _settle(zmq, pico, held, lambda r: r["held"])
             assert pico.action(reading, context).driving
+
+            # A stale link says nothing about the grip, so it is not a release.
+            zmq.frame = None
+            time.sleep(pico._device.max_stale_s + 0.05)
+            reading = pico.get_observation()
+            assert reading["stale"] is True
+            assert not pico.action(reading, context).driving
+            reading = _settle(zmq, pico, held, lambda r: r["held"])
+            assert not pico.action(reading, context).driving
+            assert pico.fault == "right:unavailable"
         finally:
             pico.disconnect()
+
+
+def test_pico_gripper_buttons_drive_an_idle_arm_only_when_enabled():
+    """Released, the gripper follows its measured opening unless told otherwise."""
+    import numpy as np
+    from robot_mocks import mocked_sdks
+    from robot_mocks.arms import FreeToolKinematics
+    from robot_mocks.teleop import pico_packet
+
+    context = {"joint_positions": np.array([0.3, 0.0, 0.2, 0.0, 0.0, 0.0, 0.6])}
+    with mocked_sdks():
+        from rlinf.robotics.parts.transports import pico as transport
+
+        zmq = transport.zmq
+        for while_idle, expected in ((False, 0.6), (True, 0.0)):
+            pico = _pico_joint(FreeToolKinematics(), gripper_while_idle=while_idle)
+            pico.connect()
+            try:
+                pressed = _settle(
+                    zmq,
+                    pico,
+                    pico_packet({"A": True}),
+                    lambda r: r["calibrated"] and r["grip_close"] and not r["held"],
+                )
+                idle = pico.action(pressed, context)
+                assert idle.parts["end_effector"][0] == pytest.approx(expected)
+                assert idle.driving == while_idle
+            finally:
+                pico.disconnect()
 
 
 def test_pico_builds_the_variant_the_arm_can_accept():
@@ -4332,6 +4407,124 @@ def test_orbbec_camera_has_local_remote_observation_parity(node_rank):
         assert not camera.is_connected
 
 
+def test_a_uvc_runs_against_a_faked_sdk():
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.cameras.base import CameraInfo
+        from rlinf.robotics.parts.cameras.uvc import UVCCamera
+
+        camera = UVCCamera(
+            CameraInfo(
+                name="webcam",
+                serial_number="0",
+                camera_type="uvc",
+                fps=10,
+                resolution=(64, 48),
+            )
+        )
+        assert not camera.is_connected
+        camera.connect()
+        assert camera.is_connected
+
+        frame = camera.get_observation()["frame"]
+        assert frame.shape == (48, 64, 3)
+        assert frame.dtype == np.uint8
+
+        camera.disconnect()
+        assert not camera.is_connected
+
+
+def test_a_uvc_preserves_the_delivered_frame(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.cameras.base import CameraInfo
+    from rlinf.robotics.parts.cameras.uvc import UVCCamera
+
+    delivered = np.arange(48 * 64 * 3, dtype=np.uint8).reshape(48, 64, 3)
+    with mocked_sdks() as made:
+        monkeypatch.setattr(
+            made["cv2"].VideoCapture, "read", lambda self: (True, delivered.copy())
+        )
+        camera = UVCCamera(
+            CameraInfo(
+                name="webcam",
+                serial_number="0",
+                camera_type="uvc",
+                resolution=(32, 32),
+            )
+        )
+        camera.connect()
+        try:
+            np.testing.assert_array_equal(camera.get_observation()["frame"], delivered)
+        finally:
+            camera.disconnect()
+
+
+def test_a_uvc_opens_a_by_id_serial_from_discover(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        from rlinf.robotics.parts.cameras.base import CameraInfo
+        from rlinf.robotics.parts.cameras.uvc import UVCCamera
+
+        # UVC discovery returns the full stable device path.
+        basename = "usb-USB_Camera_USB_Camera_2505280051-video-index0"
+        by_id = f"/dev/v4l/by-id/{basename}"
+
+        def exists(path, _real=os.path.exists):
+            return path == by_id or _real(path)
+
+        monkeypatch.setattr(os.path, "exists", exists)
+
+        camera = UVCCamera(
+            CameraInfo(
+                name="webcam",
+                serial_number=by_id,
+                camera_type="uvc",
+                fps=10,
+                resolution=(64, 48),
+            )
+        )
+        camera.connect()
+        try:
+            frame = camera.get_observation()["frame"]
+            assert frame.shape == (48, 64, 3)
+        finally:
+            camera.disconnect()
+        # Preserve the discovered device path through capture startup.
+        assert made["cv2"].opens == [by_id]
+
+
+def test_lumos_and_uvc_use_distinct_mock_formats():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.cameras.base import CameraInfo
+    from rlinf.robotics.parts.cameras.lumos import LumosCamera
+
+    with mocked_sdks() as made:
+        made["cv2"].device_formats[1] = "I420"
+        for camera_cls, kind, serial in (
+            (LumosCamera, "lumos", "1"),
+            (UVCCamera, "uvc", "0"),
+        ):
+            camera = camera_cls(
+                CameraInfo(
+                    name=kind,
+                    serial_number=serial,
+                    camera_type=kind,
+                    resolution=(64, 48),
+                )
+            )
+            camera.connect()
+            try:
+                frame = camera.get_observation()["frame"]
+                assert frame.shape == (48, 64, 3)
+                assert frame.dtype == np.uint8
+            finally:
+                camera.disconnect()
+
+
 def test_a_real_arm_runs_against_a_faked_sdk():
     from robot_mocks import mocked_sdks
 
@@ -4352,6 +4545,26 @@ def test_a_real_arm_runs_against_a_faked_sdk():
 
         arm.disconnect()
         assert not arm.is_connected
+
+
+def test_a_franky_arm_on_fakes_leaves_the_test_process_unhardened(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from robot_mocks import mocked_sdks
+
+    # mlockall(MCL_FUTURE) in the pytest process makes a later Ray connection
+    # abort once the object store mapping exceeds RLIMIT_MEMLOCK.
+    calls = []
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(os, "sched_setscheduler", lambda *args: calls.append(args))
+    monkeypatch.setattr(os, "sched_setaffinity", lambda *args: calls.append(args))
+
+    with mocked_sdks():
+        arm = FrankyArm("10.0.0.1")
+        arm.connect()
+        arm.disconnect()
+
+    assert calls == []
 
 
 def test_a_franky_arm_takes_no_end_effector_settings():
@@ -4376,13 +4589,6 @@ def franky_arm(
     from rlinf.robotics.parts import claims
 
     monkeypatch.setattr(claims, "_CLAIM_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        ctypes,
-        "CDLL",
-        lambda *args, **kwargs: SimpleNamespace(mlockall=lambda flags: 0),
-    )
-    monkeypatch.setattr(os, "sched_setscheduler", lambda *args: None)
-    monkeypatch.setattr(os, "sched_setaffinity", lambda *args: None)
     with mocked_sdks() as sdk:
         arm = FrankyArm("10.0.0.1")
         arm.connect()
@@ -4684,6 +4890,7 @@ def test_the_bench_check_runs_a_whole_robot_on_fakes():
 def test_every_shipped_robot_runs_on_faked_sdks():
     from robot_mocks import mocked_sdks
 
+    from rlinf.robotics.parts.cameras import CameraInfo
     from toolkits.realworld_check.check_robot_parts import check
 
     robots = {
@@ -4731,6 +4938,19 @@ def test_every_shipped_robot_runs_on_faked_sdks():
             "node_rank": 0,
             "enable_base": True,
         },
+        "LeKiwi": {
+            "node_rank": 0,
+            "port": "/dev/ttyACM0",
+            "cameras": {
+                "front": CameraInfo(
+                    name="front",
+                    serial_number="0",
+                    camera_type="uvc",
+                    resolution=(64, 48),
+                    fps=5,
+                )
+            },
+        },
     }
     with mocked_sdks():
         import rlinf.robotics.robots  # noqa: F401
@@ -4738,6 +4958,93 @@ def test_every_shipped_robot_runs_on_faked_sdks():
         failed = [name for name, args in robots.items() if check(name, args) != 0]
 
     assert failed == []
+
+
+def test_lekiwi_base_drives_and_reads_back_velocity():
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        from rlinf.robotics.parts.mobility import LeKiwiBase
+
+        base = LeKiwiBase("/dev/ttyACM0")
+        assert base.observation_features == {
+            "velocity": {"shape": (3,), "dtype": "float32"}
+        }
+        assert base.action_features == base.observation_features
+
+        base.connect()
+        try:
+            # The base starts at rest.
+            np.testing.assert_allclose(
+                base.get_observation()["velocity"], [0.0, 0.0, 0.0], atol=1e-6
+            )
+
+            # A forward command round-trips through the wheel kinematics.
+            applied = base.send_action(
+                {"velocity": np.array([0.1, 0.0, 0.0], dtype=np.float32)}
+            )
+            np.testing.assert_allclose(applied["velocity"], [0.1, 0.0, 0.0], atol=0.02)
+            np.testing.assert_allclose(
+                base.get_observation()["velocity"], [0.1, 0.0, 0.0], atol=0.02
+            )
+
+            # Lateral and spin round-trip together, in one command.
+            base.send_action({"velocity": np.array([0.0, 0.1, 30.0], dtype=np.float32)})
+            np.testing.assert_allclose(
+                base.get_observation()["velocity"], [0.0, 0.1, 30.0], atol=0.3
+            )
+
+            # reset() stops the base.
+            base.reset()
+            np.testing.assert_allclose(
+                base.get_observation()["velocity"], [0.0, 0.0, 0.0], atol=1e-6
+            )
+        finally:
+            base.disconnect()
+
+        bus = made["lerobot.motors.feetech"].FeetechMotorsBus.instances[-1]
+        assert not bus.is_connected
+        assert bus.disable_calls >= 1, "release must drop torque"
+
+
+def test_lekiwi_wheel_mapping_matches_lerobot():
+    """Per-wheel signs and units are lerobot's LeKiwi contract."""
+    import math
+
+    from rlinf.robotics.parts.mobility import body_to_wheel_raw
+
+    def rounded(x, y, theta, **kwargs):
+        return {
+            name: round(value)
+            for name, value in body_to_wheel_raw(x, y, theta, **kwargs).items()
+        }
+
+    assert rounded(0.0, 0.0, 0.0) == {"left": 0, "back": 0, "right": 0}
+    assert rounded(0.1, 0.0, 0.0) == {"left": -1129, "back": 0, "right": 1129}
+    assert rounded(0.0, 0.1, 0.0) == {"left": 652, "back": -1304, "right": 652}
+    assert rounded(0.0, 0.0, 30.0) == {"left": 853, "back": 853, "right": 853}
+    assert rounded(-0.1, 0.0, 0.0) == {
+        name: -value for name, value in rounded(0.1, 0.0, 0.0).items()
+    }
+
+    for not_finite in ((math.nan, 0.0, 0.0), (0.0, math.inf, 0.0)):
+        with pytest.raises(ValueError):
+            body_to_wheel_raw(*not_finite)
+    with pytest.raises(ValueError):
+        body_to_wheel_raw(0.0, 0.0, 0.0, wheel_radius=0.0)
+
+
+def test_lekiwi_wheel_limit_slows_a_direction_instead_of_skewing_it():
+    from rlinf.robotics.parts.mobility import body_to_wheel_raw, limit_wheel_raw
+
+    raw = body_to_wheel_raw(0.3, 0.2, 90.0)
+    peak = max(abs(value) for value in raw.values())
+    limited, scale = limit_wheel_raw(raw, 100)
+
+    assert max(abs(value) for value in limited.values()) == 100
+    assert scale == pytest.approx(peak / 100)
+    for name, value in raw.items():
+        assert limited[name] == round(value / scale)
 
 
 def test_a_worker_installs_the_fakes_for_itself():
@@ -5726,6 +6033,187 @@ def test_so101_commands_are_converted_back_to_degrees():
         assert wire["shoulder_pan.pos"] == pytest.approx(90.0)
         # send_action reports what actually reached the arm, in radians.
         assert sent["joint_position"][0] == pytest.approx(np.pi / 2)
+
+        arm.disconnect()
+
+
+def test_so101_pose_waits_until_joints_are_still(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.arms.so101 import SO101Arm
+
+        arm = SO101Arm("/dev/mock-so101")
+        arm.connect()
+        waited = []
+        monkeypatch.setattr(arm, "wait_until_still", lambda: waited.append(True))
+        try:
+            arm.move_to_pose(np.r_[np.zeros(5), 0.0], duration=0.01, max_velocity=100.0)
+            assert waited == [True]
+        finally:
+            arm.disconnect()
+
+
+def test_so101_pose_monitors_the_commanded_gripper_position(monkeypatch, caplog):
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        from lerobot.robots.so_follower import SO101Follower
+
+        from rlinf.robotics.parts.arms.so101 import SO101Arm
+
+        SO101Follower.jaw_step = 5.0
+        SO101Follower.jaw_lag = 0
+        arm = SO101Arm("/dev/mock-so101")
+        arm.connect()
+        device = made["lerobot.robots.so_follower"].SO101Follower.instances[-1]
+        device.positions["gripper.pos"] = 100.0
+        original_read = device.get_observation
+        reads = 0
+
+        def read_after_startup_lag():
+            nonlocal reads
+            reads += 1
+            return dict(device.positions) if reads <= 5 else original_read()
+
+        monkeypatch.setattr(device, "get_observation", read_after_startup_lag)
+        try:
+            arm.move_to_pose(np.zeros(6), duration=0.8, max_velocity=100.0)
+            assert arm.get_state().gripper_position[0] == pytest.approx(0.0)
+            assert all(len(command) == 6 for command in device.sent)
+            assert "SO-101 gripper stall relief" not in caplog.text
+        finally:
+            arm.disconnect()
+            SO101Follower.jaw_step = None
+            SO101Follower.jaw_lag = 1
+
+
+def test_so101_pose_relieves_a_blocked_gripper_during_trajectory(caplog):
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        from lerobot.robots.so_follower import SO101Follower
+
+        from rlinf.robotics.parts.arms.so101 import SO101Arm
+
+        SO101Follower.jaw_limit = 30.0
+        arm = SO101Arm("/dev/mock-so101")
+        arm.connect()
+        device = made["lerobot.robots.so_follower"].SO101Follower.instances[-1]
+        device.positions["gripper.pos"] = 100.0
+        try:
+            arm.move_to_pose(
+                np.r_[np.ones(5) * 0.1, 0.0], duration=0.8, max_velocity=100.0
+            )
+            hold_indices = [
+                index
+                for index, command in enumerate(device.sent)
+                if set(command) == {"gripper.pos"}
+            ]
+            assert hold_indices
+            assert hold_indices[0] < len(device.sent) - 1
+            assert device.sent[-1]["gripper.pos"] == pytest.approx(30.0)
+            assert device.sent[-1]["shoulder_pan.pos"] == pytest.approx(np.rad2deg(0.1))
+            assert "SO-101 gripper stall relief" in caplog.text
+        finally:
+            arm.disconnect()
+            SO101Follower.jaw_limit = None
+
+
+def test_so101_leader_ignores_follower_gripper_mismatch_when_idle():
+    from rlinf.robotics.parts.teleop.so101_leader import SO101Leader
+
+    leader = SO101Leader("/dev/mock-so101")
+    reading = {"joint_position": np.zeros(5), "grip": np.array([1.0])}
+    action = leader.action(
+        reading,
+        {
+            "joint_positions": np.zeros((1, 5)),
+            "gripper_open": np.array([0.4]),
+        },
+    )
+
+    assert not action.driving
+    np.testing.assert_allclose(action.parts["arm"], np.zeros(5))
+    np.testing.assert_allclose(action.parts["end_effector"], [0.4])
+    np.testing.assert_allclose(action.info["so101_idle_hold_action"], [0.0] * 5 + [0.4])
+
+
+def test_so101_leader_detects_gripper_only_motion():
+    from rlinf.robotics.parts.teleop.so101_leader import SO101Leader
+
+    leader = SO101Leader("/dev/mock-so101")
+    context = {
+        "joint_positions": np.zeros((1, 5)),
+        "gripper_open": np.array([0.4]),
+    }
+    leader.action({"joint_position": np.zeros(5), "grip": np.array([0.0])}, context)
+    action = leader.action(
+        {"joint_position": np.zeros(5), "grip": np.array([0.2])}, context
+    )
+
+    assert action.driving
+    np.testing.assert_allclose(action.parts["end_effector"], [0.2])
+
+
+def test_so101_leader_disconnects_after_torque_release_failure():
+    from rlinf.robotics.parts.teleop.so101_leader import SO101Leader
+
+    leader = SO101Leader("/dev/mock-so101")
+    leader._torque_enabled = True
+    disconnected = []
+
+    class Device:
+        def disconnect(self):
+            disconnected.append(True)
+
+    def fail_to_disable(_enabled):
+        raise RuntimeError("torque release failed")
+
+    leader._set_torque = fail_to_disable
+    with pytest.raises(RuntimeError, match="torque release failed"):
+        leader._release(Device())
+    assert disconnected == [True]
+
+
+def test_so101_leader_anchors_motion_after_manual_release():
+    from rlinf.robotics.parts.teleop.so101_leader import SO101Leader
+
+    leader = SO101Leader("/dev/mock-so101")
+    leader._manual_release_pending = True
+    context = {"joint_positions": np.zeros((1, 5)), "gripper_open": np.array([0.0])}
+    first = {"joint_position": np.full(5, 0.2), "grip": np.array([0.5])}
+    same = leader.action(first, context)
+    assert not same.driving
+
+    assert not leader.action(first, context).driving
+    moved = {
+        "joint_position": np.full(5, 0.2 + leader.MOVEMENT_EPSILON * 2),
+        "grip": np.array([0.5]),
+    }
+    assert leader.action(moved, context).driving
+
+    grip_moved = {
+        "joint_position": np.full(5, 0.2),
+        "grip": np.array([0.5 + 2 * leader.MOVEMENT_EPSILON]),
+    }
+    leader._manual_release_reference = np.concatenate(
+        (first["joint_position"], first["grip"])
+    )
+    assert leader.action(grip_moved, context).driving
+
+
+def test_so101_clips_out_of_range_gripper_feedback_to_the_public_contract():
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.arms.so101 import SO101Arm
+
+        arm = SO101Arm("/dev/mock-so101")
+        arm.connect()
+        arm._robot.positions["gripper.pos"] = 125.0
+
+        assert arm.get_state().gripper_position[0] == pytest.approx(1.0)
 
         arm.disconnect()
 
@@ -7441,6 +7929,35 @@ def test_joint_stream_streams_limited_setpoints_for_any_driver():
     assert stream._thread is None
 
 
+def test_a_braked_setpoint_stream_stops_within_its_limits():
+    """Braking ends a move early, along its direction, within the acceleration limit."""
+    from rlinf.robotics import MotionProfile, SetpointStreamer
+
+    vmax, amax, dt = 1.0, 4.0, 0.01
+    target = np.array([1.0, -0.6, 0.3])
+    streamer = SetpointStreamer(
+        np.zeros(3), max_velocity=vmax, max_acceleration=amax, max_extrapolation_s=0.1
+    )
+    duration = MotionProfile().move_duration(
+        target, max_velocity=vmax, max_acceleration=amax
+    )
+    done = streamer.start_move(target, 0.0, duration)
+    path = [streamer.step(k * dt, dt) for k in range(1, int(0.5 * duration / dt))]
+    rest = streamer.brake()
+    now = len(path) * dt
+    path += [streamer.step(now + k * dt, dt) for k in range(1, 100)]
+
+    assert done.is_set() and not streamer.move_completed
+    # The arm stops ahead of where it was braked, short of the old target.
+    braked_at = path[int(0.5 * duration / dt) - 2]
+    assert np.all(np.sign(rest - braked_at) == np.sign(target))
+    assert np.all(np.abs(rest) < np.abs(target))
+    velocity = np.diff(path, axis=0) / dt
+    assert np.abs(np.diff(velocity, axis=0)).max() <= amax * dt + 1e-9
+    assert np.max((np.asarray(path) - rest) * np.sign(target)) < 1e-4
+    np.testing.assert_allclose(path[-1], rest, atol=1e-6)
+
+
 def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -7674,6 +8191,62 @@ def test_r2_streams_commands_from_a_fixed_rate_servo_loop():
         finally:
             robot.disconnect()
         assert conn._stream._thread is None
+
+
+def test_r2_hold_stops_a_running_move_and_base_pulse_where_they_are():
+    """hold() ends a move early; the next command starts from where the arm stopped."""
+    from robot_mocks import mocked_sdks
+
+    def _settled(arm: Any) -> bool:
+        before = arm.get_observation()["joint_position"]
+        time.sleep(0.05)
+        return np.allclose(arm.get_observation()["joint_position"], before, atol=1e-4)
+
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        robot = _r2_robot(enable_base=True)
+        robot.connect()
+        conn = robot.owners()[0]
+        arm = robot.child("left").child("arm")
+        try:
+            target = np.array([0.6, 0.5, 0.3, -0.8, 0.3, 0.3, 0.3], dtype=np.float32)
+            moved: dict[str, bool] = {}
+            mover = threading.Thread(
+                target=lambda: moved.setdefault(
+                    "ok", conn.move_body_smooth(left_arm=target, max_velocity=0.5)
+                )
+            )
+            mover.start()
+            time.sleep(0.4)
+            conn.hold()
+            mover.join(timeout=2.0)
+
+            assert moved == {"ok": False}
+            assert _wait_until(lambda: _settled(arm))
+            stopped = arm.get_observation()["joint_position"]
+            assert 0.05 < np.abs(stopped).max() and not np.allclose(
+                stopped, target, atol=0.05
+            )
+            # A head move afterwards leaves the stopped arm where it is.
+            assert conn.move_body_smooth(neck=[0.1, -0.2])
+            np.testing.assert_allclose(
+                arm.get_observation()["joint_position"], stopped, atol=1e-3
+            )
+
+            pulse = threading.Thread(
+                target=conn.move_base_pulse,
+                args=([0.2, 0.0, 0.0],),
+                kwargs={"duration": 3.0},
+            )
+            started = time.monotonic()
+            pulse.start()
+            time.sleep(0.3)
+            conn.hold()
+            pulse.join(timeout=2.0)
+            assert not pulse.is_alive() and time.monotonic() - started < 1.5
+            assert controller.base_commands[-1] == [0.0, 0.0, 0.0]
+        finally:
+            robot.disconnect()
 
 
 def test_r2_fault_handling_follows_the_controller_codes():
@@ -7932,6 +8505,7 @@ def test_r2_kinematics_adapter_and_pico_joint():
             hand="right",
             zmq_addr="tcp://x:1",
             gripper_trigger="trigger",
+            gripper_while_idle=True,
             calibration={
                 "enabled": True,
                 "auto_calibrate_on_start": True,
@@ -8134,3 +8708,390 @@ def test_r2_kinematics_adapter_and_pico_joint():
             assert pico.action(reengaged, mid_travel_ctx).driving
         finally:
             pico.disconnect()
+
+
+def wheel_command(
+    x: float,
+    y: float,
+    theta: float,
+    *,
+    wheel_radius: float = 0.05,
+    base_radius: float = 0.125,
+    max_raw: int = 3000,
+) -> dict[str, int]:
+    """Return the servo command the base sends for one body velocity."""
+    raw = body_to_wheel_raw(
+        x, y, theta, wheel_radius=wheel_radius, base_radius=base_radius
+    )
+    return limit_wheel_raw(raw, max_raw)[0]
+
+
+class TestLeKiwi(unittest.TestCase):
+    def setUp(self) -> None:
+        self.args = parse_args(["teleop", "--port", "fake", "--fps", "1000"])
+        self.params = {
+            "wheel_radius": self.args.wheel_radius,
+            "base_radius": self.args.base_radius,
+            "max_raw": self.args.max_raw,
+            "fps": self.args.fps,
+        }
+
+    def test_keys_and_opposing_directions(self) -> None:
+        control = KeyboardControl()
+        for key, expected in {
+            "w": (0.1, 0.0, 0.0),
+            "s": (-0.1, 0.0, 0.0),
+            "a": (0.0, 0.1, 0.0),
+            "d": (0.0, -0.1, 0.0),
+            "z": (0.0, 0.0, 30.0),
+            "x": (0.0, 0.0, -30.0),
+        }.items():
+            with self.subTest(key=key):
+                self.assertEqual(control.action({key}), expected)
+        self.assertEqual(control.action(set("wasdzx")), (0.0, 0.0, 0.0))
+        self.assertEqual(control.action(set()), (0.0, 0.0, 0.0))
+
+    def test_speed_changes_once_per_press_and_stays_in_range(self) -> None:
+        control = KeyboardControl()
+        for _ in range(5):
+            self.assertEqual(control.action({"r", "w"})[0], 0.2)
+        control.action(set())
+        self.assertEqual(control.action({"r", "w"})[0], 0.3)
+        for _ in range(5):
+            control.action(set())
+            self.assertEqual(control.action({"r", "w"})[0], 0.3)
+        for _ in range(5):
+            control.action({"f"})
+            control.action(set())
+        self.assertEqual(control.action({"w"})[0], 0.1)
+
+    def test_release_and_quit_stop_wheels(self) -> None:
+        keyboard = FakeKeyboard([{"W"}, set(), {"a"}, {"q", "w"}])
+        bus = FakeWheelBus()
+        run_teleoperation(keyboard, bus, **self.params)
+        self.assertEqual(bus.commands[0], wheel_command(0.1, 0, 0))
+        self.assertFalse(any(bus.commands[1].values()))
+        self.assertEqual(len(bus.commands), 4)
+        self.assertFalse(any(bus.commands[-1].values()))
+        self.assert_stopped(bus, keyboard)
+
+    def test_listener_loss_stops_without_replaying_held_key(self) -> None:
+        keyboard = FakeKeyboard([{"w"}, None])
+        bus = FakeWheelBus()
+        run_teleoperation(keyboard, bus, **self.params)
+        self.assertEqual(len(bus.commands), 2)
+        self.assertFalse(any(bus.commands[-1].values()))
+        self.assert_stopped(bus, keyboard)
+
+    def test_no_keyboard_never_opens_usb(self) -> None:
+        keyboard = FakeKeyboard([], available=False)
+        bus = FakeWheelBus()
+        with self.assertRaisesRegex(RuntimeError, "Keyboard capture"):
+            run_teleoperation(keyboard, bus, **self.params)
+        self.assertFalse(bus.connect_attempted)
+
+    def test_interrupt_and_input_error_stop_wheels(self) -> None:
+        for error in (KeyboardInterrupt(), RuntimeError("input failure")):
+            with self.subTest(error=type(error).__name__):
+                keyboard = FakeKeyboard([{"z"}, error])
+                bus = FakeWheelBus()
+                with self.assertRaises(type(error)):
+                    run_teleoperation(keyboard, bus, **self.params)
+                self.assert_stopped(bus, keyboard)
+
+    def test_movement_error_stops_and_closes_usb(self) -> None:
+        keyboard = FakeKeyboard([{"w"}])
+        bus = FakeWheelBus(fail_motion=True)
+        with self.assertRaisesRegex(OSError, "USB error"):
+            run_teleoperation(keyboard, bus, **self.params)
+        self.assert_stopped(bus, keyboard)
+
+    def test_unreachable_wheel_does_not_prevent_other_stops_or_port_close(self) -> None:
+        keyboard = FakeKeyboard([{"z"}])
+        bus = FakeWheelBus(fail_motion=True, lost_wheel="left")
+        with self.assertRaises(OSError):
+            run_teleoperation(keyboard, bus, **self.params)
+        self.assertEqual(bus.stop_attempts[-3:], ["left", "back", "right"])
+        self.assertEqual(bus.disable_attempts[-3:], ["left", "back", "right"])
+        self.assertEqual(bus.velocity["back"], 0)
+        self.assertEqual(bus.velocity["right"], 0)
+        self.assertFalse(bus.is_connected)
+        self.assertFalse(keyboard.is_connected)
+
+    def test_partial_connection_failure_closes_port(self) -> None:
+        keyboard = FakeKeyboard([])
+        bus = FakeWheelBus(fail_connect=True)
+        with self.assertRaisesRegex(OSError, "handshake"):
+            run_teleoperation(keyboard, bus, **self.params)
+        self.assert_stopped(bus, keyboard)
+
+    def test_preview_runs_without_motor_bus(self) -> None:
+        keyboard = FakeKeyboard([{"w"}, set(), {"q"}])
+        run_teleoperation(keyboard, None, **self.params)
+        self.assertFalse(keyboard.is_connected)
+
+    def test_remote_receiver_drives_from_streamed_keys(self) -> None:
+        source = FakeKeySource([(True, {"w"}), (True, {"q", "w"})])
+        bus = FakeWheelBus()
+        run_receiver(source, bus, **self.params)
+        self.assertEqual(bus.commands[0], wheel_command(0.1, 0, 0))
+        self.assertFalse(any(bus.velocity.values()))
+        self.assertFalse(any(bus.torque.values()))
+        self.assertFalse(bus.is_connected)
+
+    def test_remote_receiver_stops_when_the_sender_disappears(self) -> None:
+        source = FakeKeySource([(True, {"w"}), (False, set()), (True, {"q"})])
+        bus = FakeWheelBus()
+        run_receiver(source, bus, **self.params)
+        self.assertFalse(any(bus.commands[1].values()))
+        self.assertFalse(bus.is_connected)
+
+    def test_invalid_options_are_rejected(self) -> None:
+        for flags in (
+            [],
+            ["wheels"],
+            ["wheels", "--port", "fake", "--raw", "0"],
+            ["wheels", "--port", "fake", "--seconds", "0"],
+            ["camera", "--width", "0"],
+            ["camera", "--fps", "0"],
+            ["teleop"],
+            ["teleop", "--dry-run", "--fps", "0"],
+            ["teleop", "--dry-run", "--fps", "nan"],
+            ["teleop", "--dry-run", "--wheel-radius", "-1"],
+            ["teleop", "--dry-run", "--base-radius", "inf"],
+            ["teleop", "--dry-run", "--max-raw", "32768"],
+            ["teleop", "--dry-run", "--max-raw", "0"],
+            ["teleop", "--listen"],
+            ["teleop", "--listen", "--port", "fake", "--input-timeout", "0"],
+            ["teleop", "--listen", "--port", "fake", "--remote-port", "0"],
+            ["teleop", "--listen", "--remote", "robot"],
+            ["teleop", "--remote", "robot", "--port", "fake"],
+            ["teleop", "--remote", "robot", "--dry-run"],
+            ["teleop", "--remote", "robot", "--connect-timeout", "nan"],
+        ):
+            with (
+                self.subTest(flags=flags),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(flags)
+        self.assertEqual(parse_args(["wheels", "--port", "fake"]).command, "wheels")
+        self.assertEqual(parse_args(["camera"]).command, "camera")
+        self.assertTrue(parse_args(["teleop", "--dry-run"]).dry_run)
+        self.assertTrue(parse_args(["teleop", "--listen", "--port", "fake"]).listen)
+        self.assertEqual(parse_args(["teleop", "--remote", "robot"]).remote, "robot")
+
+    def test_wheel_check_reads_each_wheel_back(self) -> None:
+        bus = FakeWheelBus()
+        measured = spin_each_wheel(bus, raw=100, seconds=0.02)
+        self.assertEqual(measured, dict.fromkeys(("left", "back", "right"), 100))
+        self.assertTrue(report(100, measured))
+        self.assertFalse(any(bus.velocity.values()))
+        self.assertFalse(any(bus.torque.values()))
+        self.assertFalse(bus.is_connected)
+
+    def test_wheel_check_flags_a_wheel_that_did_not_turn(self) -> None:
+        self.assertFalse(report(100, {"left": 100, "back": 0, "right": 100}))
+
+    def test_camera_check_requires_a_choice_when_several_cameras_exist(self) -> None:
+        with mock.patch.object(UVCCamera, "discover", return_value={"2", "0"}):
+            with self.assertRaisesRegex(RuntimeError, "Several webcams"):
+                pick_device(None)
+            self.assertEqual(pick_device("2"), "2")
+
+    def assert_stopped(self, bus: FakeWheelBus, keyboard: FakeKeyboard) -> None:
+        self.assertFalse(any(bus.velocity.values()))
+        self.assertFalse(any(bus.torque.values()))
+        self.assertFalse(bus.is_connected)
+        self.assertFalse(keyboard.is_connected)
+
+
+@pytest.mark.parametrize("entrypoint", ["start", "spin"])
+@pytest.mark.parametrize("failure", ["connect", "write", "enable_torque"])
+def test_lekiwi_initialization_failure_releases_wheels(
+    monkeypatch, entrypoint, failure
+):
+    bus = FakeWheelBus()
+    original = getattr(bus, failure)
+    failed = False
+
+    def fail_once(*args, **kwargs):
+        nonlocal failed
+        result = original(*args, **kwargs)
+        if not failed:
+            failed = True
+            raise OSError("simulated initialization failure")
+        return result
+
+    monkeypatch.setattr(bus, failure, fail_once)
+    with pytest.raises(OSError, match="simulated initialization failure"):
+        if entrypoint == "start":
+            start_velocity_mode(bus)
+        else:
+            spin_each_wheel(bus, raw=100, seconds=0.01)
+    assert not bus.is_connected
+    assert not any(bus.velocity.values())
+    assert not any(bus.torque.values())
+
+
+def test_lekiwi_remote_timeout_stops_and_closes_motors():
+    import socket
+
+    source = SocketKeySource("127.0.0.1", 0, input_timeout=0.05)
+    bus = FakeWheelBus()
+    source.start()
+    try:
+        with socket.create_connection((source.host, source.port), timeout=1) as sender:
+            source.accept()
+            sender.sendall(b'[["w"], 0]\n')
+            with pytest.raises(TimeoutError):
+                run_receiver(
+                    source,
+                    bus,
+                    wheel_radius=0.05,
+                    base_radius=0.125,
+                    max_raw=3000,
+                    fps=1000,
+                )
+            assert any(bus.commands[0].values())
+            assert not any(bus.velocity.values())
+            assert not bus.is_connected
+    finally:
+        source.stop()
+
+
+def test_lekiwi_receiver_port_collision_fails_at_start():
+    import socket
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        source = SocketKeySource("127.0.0.1", occupied.getsockname()[1])
+        with pytest.raises(OSError):
+            source.start()
+        source.stop()
+
+
+def test_lekiwi_snapshot_replaces_keys_and_keeps_speed():
+    import socket
+
+    source = SocketKeySource("127.0.0.1", 0)
+    source.start()
+    try:
+        with socket.create_connection((source.host, source.port), timeout=1) as sender:
+            source.accept()
+            sender.sendall(b'[["w"], 1]\n')
+            assert source.read_keys() == ({"w"}, 1)
+            sender.sendall(b"[[], 2]\n")
+            assert source.read_keys() == (set(), 2)
+        assert source.read_keys() is None
+    finally:
+        source.stop()
+
+
+def test_lekiwi_serial_port_ignores_service_port(monkeypatch):
+    monkeypatch.setenv("PORT", "8080")
+    monkeypatch.setenv("SERIAL_PORT", "/dev/ttyACM0,/dev/ttyACM1")
+    monkeypatch.setenv("DISABLE_VALIDATE", "true,true")
+    configs = RobotAutoConfig.resolve([], config_cls=LeKiwiConfig, node_rank=0)
+    assert [config.serial_port for config in configs] == [
+        "/dev/ttyACM0",
+        "/dev/ttyACM1",
+    ]
+
+
+def test_lekiwi_disconnect_attempts_cleanup_after_stop_write_failure(monkeypatch):
+    bus = FakeWheelBus()
+    write = bus.sync_write
+    failed = False
+
+    def fail_first_stop(register, values, **kwargs):
+        nonlocal failed
+        if any(bus.velocity.values()) and not any(values.values()) and not failed:
+            failed = True
+            raise OSError("transient stop write failure")
+        return write(register, values, **kwargs)
+
+    monkeypatch.setattr(bus, "sync_write", fail_first_stop)
+    source = FakeKeySource([(True, {"w"}), (False, set())])
+    run_receiver(
+        source,
+        bus,
+        wheel_radius=0.05,
+        base_radius=0.125,
+        max_raw=3000,
+        fps=1000,
+    )
+    assert failed
+    assert not any(bus.velocity.values())
+    assert not any(bus.torque.values())
+    assert not bus.is_connected
+
+
+def test_lekiwi_sender_without_rlinf_dependencies_stops_on_listener_loss():
+    import json
+    import socket
+
+    root = Path(__file__).resolve().parents[2]
+    code = """
+import sys
+from types import SimpleNamespace
+from runpy import run_path
+FakeListener = run_path("tests/robot_mocks/lekiwi.py")["FakeListener"]
+from toolkits.realworld_check import test_lekiwi_env as cli
+sys.modules["pynput"] = SimpleNamespace(keyboard=SimpleNamespace(
+    Listener=FakeListener, Key=SimpleNamespace(esc="escape")))
+result = cli.main(["teleop", "--remote", "127.0.0.1", "--remote-port", sys.argv[1],
+                   "--fps", "100"])
+assert not any(name.split(".")[0] in {"rlinf", "ray", "torch", "numpy", "lerobot"} for name in sys.modules)
+sys.exit(result)
+"""
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        server.settimeout(5)
+        with subprocess.Popen(
+            [sys.executable, "-S", "-c", code, str(server.getsockname()[1])],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as sender:
+            try:
+                with server.accept()[0] as conn:
+                    conn.settimeout(5)
+                    payload = b""
+                    while chunk := conn.recv(1024):
+                        payload += chunk
+                _, stderr = sender.communicate(timeout=5)
+            finally:
+                if sender.poll() is None:
+                    sender.kill()
+                    sender.communicate()
+            assert sender.returncode == 1, stderr
+            assert "Keyboard capture stopped" in stderr
+    # A short R tap must reach the receiver even though R is already released.
+    assert json.loads(payload.splitlines()[0]) == [["w"], 1]
+
+
+def test_lekiwi_camera_explicit_device_does_not_require_discovery(monkeypatch):
+    monkeypatch.setattr(UVCCamera, "discover", lambda: set())
+    assert pick_device("0") == "0"
+    with pytest.raises(RuntimeError, match="No UVC camera found"):
+        pick_device(None)
+
+
+def test_lekiwi_camera_save_failure_returns_error(monkeypatch, tmp_path, capsys):
+    from robot_mocks import mocked_sdks
+
+    from toolkits.realworld_check.test_lekiwi_env import main
+
+    monkeypatch.setattr(UVCCamera, "discover", lambda: {"0"})
+    with mocked_sdks() as made:
+        monkeypatch.setattr(made["cv2"], "imwrite", lambda *args: False, raising=False)
+        result = main(
+            ["camera", "--device", "0", "--save", str(tmp_path / "frame.png")]
+        )
+    output = capsys.readouterr()
+    assert result == 1
+    assert "Could not save camera frame" in output.err
+    assert "Saved the last frame" not in output.out

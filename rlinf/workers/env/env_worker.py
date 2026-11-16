@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import copy
 from collections import defaultdict
 from typing import Any
 
@@ -36,7 +37,6 @@ from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
 from rlinf.utils.nested_dict_process import (
     clone_nested_to_cpu,
-    copy_dict_tensor,
     update_nested_cfg,
 )
 from rlinf.utils.obs_compression import compress_obs, is_compression_enabled
@@ -157,6 +157,11 @@ class EnvWorker(Worker):
                 self.cfg.env.eval.total_num_envs // self._world_size // self.stage_num
             )
             self.eval_batch_size = self.cfg.env.eval.total_num_envs // self.stage_num
+            self.eval_early_stop_on_done = bool(
+                eval_env_cfg.get("early_stop_on_done", False)
+            )
+        else:
+            self.eval_early_stop_on_done = False
         self.n_train_chunk_steps = 0
         if self.enable_train:
             self.n_train_chunk_steps = (
@@ -489,6 +494,10 @@ class EnvWorker(Worker):
                 intervene_actions=intervene_actions,
                 intervene_flags=intervene_flags,
                 rlt_switch_flags=rlt_switch_flags,
+                executed_mask=infos["executed_mask"]
+                if SupportedEnvType(self.cfg.env.train.env_type)
+                is SupportedEnvType.SIMPLE
+                else None,
             ),
         )
         chunk_step_payload = {
@@ -562,18 +571,17 @@ class EnvWorker(Worker):
             obs=extracted_obs,
             final_obs=final_obs,
             env_infos=infos if isinstance(infos, dict) else None,
-            transition=EnvTransition(rlt_switch_flags=rlt_switch_flags),
+            transition=EnvTransition(
+                dones=chunk_dones,
+                terminations=chunk_terminations,
+                truncations=chunk_truncations,
+                rlt_switch_flags=rlt_switch_flags,
+            ),
         )
         return env_output, env_info
 
     def _build_chunk_final_obs(self, obs_list, infos_list):
-        """Build per-env terminal observations for a whole chunk.
-
-        Matches the old wrapper semantics:
-        - default to the last rollout observation for each env
-        - if an env terminated earlier in the chunk, replace that env's observation
-          with the true `final_observation` captured at that substep
-        """
+        """Copy the last observation and restore completed environments' terminal rows."""
         if not isinstance(obs_list, (list, tuple)) or len(obs_list) == 0:
             return None
 
@@ -581,7 +589,30 @@ class EnvWorker(Worker):
         if not isinstance(last_obs, dict):
             return None
 
-        merged_final_obs = copy_dict_tensor(last_obs)
+        def replace_terminal_rows(
+            observation: dict[str, Any], terminal: dict[str, Any], done_mask: np.ndarray
+        ) -> None:
+            for key, value in observation.items():
+                if key not in terminal:
+                    continue
+                final_value = terminal[key]
+                if isinstance(value, dict) and isinstance(final_value, dict):
+                    replace_terminal_rows(value, final_value, done_mask)
+                elif isinstance(value, torch.Tensor) and isinstance(
+                    final_value, torch.Tensor
+                ):
+                    dst_mask = torch.as_tensor(done_mask, device=value.device)
+                    src_mask = dst_mask.to(device=final_value.device)
+                    value[dst_mask] = final_value[src_mask]
+                elif isinstance(value, np.ndarray) and isinstance(
+                    final_value, np.ndarray
+                ):
+                    value[done_mask] = final_value[done_mask]
+                elif isinstance(value, list) and isinstance(final_value, list):
+                    for index in np.flatnonzero(done_mask):
+                        value[index] = copy.deepcopy(final_value[index])
+
+        merged_final_obs = copy.deepcopy(last_obs)
 
         if not isinstance(infos_list, (list, tuple)):
             return merged_final_obs
@@ -612,21 +643,7 @@ class EnvWorker(Worker):
             if not done_mask.any():
                 continue
 
-            for key, value in merged_final_obs.items():
-                if key not in final_obs:
-                    continue
-
-                final_value = final_obs[key]
-                if isinstance(value, torch.Tensor) and isinstance(
-                    final_value, torch.Tensor
-                ):
-                    dst_mask = torch.as_tensor(done_mask, device=value.device)
-                    src_mask = dst_mask.to(device=final_value.device)
-                    merged_final_obs[key][dst_mask] = final_value[src_mask]
-                elif isinstance(value, np.ndarray) and isinstance(
-                    final_value, np.ndarray
-                ):
-                    merged_final_obs[key][done_mask] = final_value[done_mask]
+            replace_terminal_rows(merged_final_obs, final_obs, done_mask)
 
         return merged_final_obs
 
@@ -1274,6 +1291,7 @@ class EnvWorker(Worker):
                         decoupled_mode=self.env_decoupled_mode,
                     )
 
+            eval_epoch_done = False
             for eval_step in range(self.n_eval_chunk_steps):
                 for stage_id in range(self.stage_num):
                     policy_output = self.recv_from(
@@ -1303,6 +1321,27 @@ class EnvWorker(Worker):
                     for key, value in env_info.items():
                         eval_metrics[key].append(value)
 
+                    if (
+                        self.eval_early_stop_on_done
+                        and env_output.dones is not None
+                        and env_output.dones.any()
+                        and eval_step < self.n_eval_chunk_steps - 1
+                    ):
+                        env_batch = self._build_rollout_input_data(env_output.to_dict())
+                        env_batch["eval_epoch_done"] = True
+                        self.send_to(
+                            group_name=self.cfg.rollout.group_name,
+                            channel=rollout_channel,
+                            data=env_batch,
+                            split_fn=self._obs_split_fn,
+                            mode="eval",
+                            tag="rollout_results",
+                            route_key=stage_id if not self.env_decoupled_mode else None,
+                            decoupled_mode=self.env_decoupled_mode,
+                        )
+                        eval_epoch_done = True
+                        break
+
                     if self.cfg.env.eval.auto_reset:
                         if (
                             eval_rollout_epoch == self.eval_rollout_epoch - 1
@@ -1323,6 +1362,9 @@ class EnvWorker(Worker):
                         route_key=stage_id if not self.env_decoupled_mode else None,
                         decoupled_mode=self.env_decoupled_mode,
                     )
+
+                if eval_epoch_done:
+                    break
 
             self.finish_rollout(mode="eval")
         for stage_id in range(self.stage_num):
