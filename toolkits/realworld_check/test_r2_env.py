@@ -25,6 +25,9 @@ Examples::
 
     # Interactive CLI on a real or mock R2 robot
     python -m toolkits.realworld_check.test_r2_env --mock --interactive
+
+    # Release a faulted robot (drive power, clear faults, enable axes), then connect
+    python -m toolkits.realworld_check.test_r2_env --unlock --no-move
 """
 
 from __future__ import annotations
@@ -973,6 +976,77 @@ def _run_interactive(
             _print_status(env, obs, host)
 
 
+def _unlock_robot(timeout: float = 15.0) -> bool:
+    """Release a faulted R2: enable drive power, clear faults, enable body axes.
+
+    Run it before the env connects: a faulted R2 publishes no joint states,
+    and the connection waits for them before it attempts any recovery.
+    """
+    import rclpy
+    from r2_motion_msgs.srv import GetSystemState, SetAxisEnable
+    from rdiagnostic_msgs.srv import ClearFaults
+    from system_msgs.srv import PowerCtrl
+
+    from rlinf.robotics.parts.arms.r2 import R2_BODY_SLAVE_ADDRS
+
+    if not rclpy.ok():
+        rclpy.init()
+    node = rclpy.create_node("rlinf_r2_unlock")
+
+    def call(srv_cls: Any, name: str, fill: Any = None, wait: float = 5.0) -> Any:
+        client = node.create_client(srv_cls, name)
+        if not client.wait_for_service(timeout_sec=wait):
+            raise RuntimeError(f"R2 service {name} not available within {wait} s")
+        request = srv_cls.Request()
+        if fill is not None:
+            fill(request)
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=wait)
+        if not future.done():
+            raise RuntimeError(f"R2 service {name} did not answer within {wait} s")
+        return future.result()
+
+    def system_state() -> Any:
+        return call(GetSystemState, "/robotic/get_system_state_cmd", wait=3.0)
+
+    try:
+        state = system_state()
+        print(
+            f"  unlock: state={state.state} ({state.message}), "
+            f"error={state.error_code.error_code} ({state.error_code.message})"
+        )
+        resp = call(PowerCtrl, "/power_ctrl", lambda r: setattr(r, "cmd", 4))
+        print(f"  unlock: drive power -> success={resp.success} ({resp.message})")
+        resp = call(ClearFaults, "/clear_faults", wait=10.0)
+        print(f"  unlock: clear faults -> success={resp.success} ({resp.message})")
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = system_state()
+            if state.state != 4:
+                break
+            time.sleep(0.5)
+        print(
+            f"  unlock: state={state.state} ({state.message}), "
+            f"error={state.error_code.error_code} ({state.error_code.message})"
+        )
+        if state.state == 4:
+            print("  unlock: still FAULT; check the e-stop, charger and drive power.")
+            return False
+
+        def fill_enable(req: Any) -> None:
+            req.slave_addrs = list(R2_BODY_SLAVE_ADDRS)
+            req.enable = True
+
+        resp = call(
+            SetAxisEnable, "/robotic/set_axis_enable_cmd", fill_enable, wait=25.0
+        )
+        print(f"  unlock: enable body axes -> success={resp.success}")
+        return True
+    finally:
+        node.destroy_node()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1097,6 +1171,14 @@ def main() -> None:
         default=None,
         help="ZeroMQ endpoint for PICO VR stream (default: R2_PICO_ZMQ_ADDR or ipc:///tmp/vr_data.ipc)",
     )
+    parser.add_argument(
+        "--unlock",
+        action="store_true",
+        help=(
+            "before connecting, release a faulted robot: enable drive power, "
+            "clear faults, and enable the body axes (the axes may release their brakes)"
+        ),
+    )
     args = parser.parse_args()
     if not np.isfinite(args.fps) or args.fps <= 0:
         parser.error("--fps must be finite and positive")
@@ -1116,6 +1198,14 @@ def main() -> None:
     with context:
         from rlinf.envs.real.r2 import R2ReachEnv
         from rlinf.robotics import R2Config, RobotInfo
+
+        if args.unlock:
+            if args.mock:
+                parser.error(
+                    "--unlock needs a real robot and cannot be used with --mock"
+                )
+            if not _unlock_robot():
+                raise SystemExit("R2 is still faulted after unlock; not connecting.")
 
         enable_base = bool(args.enable_base)
         if args.no_cameras or (

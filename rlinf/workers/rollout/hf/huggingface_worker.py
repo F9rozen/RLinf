@@ -118,9 +118,9 @@ class MultiStepRolloutWorker(Worker):
         )
         self.n_eval_chunk_steps = 0
         if self.enable_eval:
-            self.n_eval_chunk_steps = (
-                cfg.env.eval.max_steps_per_rollout_epoch
-                // self.model_cfg.num_action_chunks
+            self.n_eval_chunk_steps = cfg.env.eval.max_steps_per_rollout_epoch // (
+                cfg.env.eval.get("execute_steps", None)
+                or self.model_cfg.num_action_chunks
             )
         self.collect_prev_infos = self.cfg.rollout.get("collect_prev_infos", True)
         self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)

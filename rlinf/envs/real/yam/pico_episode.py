@@ -271,9 +271,9 @@ class YamPicoEpisode(gym.Wrapper):
             if self._recording:
                 event = "end_success"
                 reward, terminated, manual_done = 1.0, True, True
+                # reset() tells the controllers to keep their grip anchor, and
+                # only when the reset leaves the arms where they are.
                 self._preserve_reference = True
-                for controller in self._controllers():
-                    controller.preserve_reference()
             else:
                 self._recording = True
                 reset_record = True

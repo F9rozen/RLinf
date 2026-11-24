@@ -1704,10 +1704,19 @@ def validate_embodied_cfg(cfg):
         ), (
             "env.eval.total_num_envs // env_world_size // rollout.pipeline_stage_num must be divisible by the group size"
         )
+        eval_execute_steps = cfg.env.eval.get("execute_steps", None)
+        if eval_execute_steps is not None:
+            assert 1 <= eval_execute_steps <= model_cfg.num_action_chunks, (
+                "env.eval.execute_steps must be in [1, actor.model.num_action_chunks], "
+                f"got {eval_execute_steps} with num_action_chunks={model_cfg.num_action_chunks}"
+            )
         assert (
-            cfg.env.eval.max_steps_per_rollout_epoch % model_cfg.num_action_chunks == 0
+            cfg.env.eval.max_steps_per_rollout_epoch
+            % (eval_execute_steps or model_cfg.num_action_chunks)
+            == 0
         ), (
-            "env.eval.max_steps_per_rollout_epoch must be divisible by actor.model.num_action_chunks"
+            "env.eval.max_steps_per_rollout_epoch must be divisible by "
+            "env.eval.execute_steps (or actor.model.num_action_chunks when it is unset)"
         )
         if cfg.env.eval.get("early_stop_on_done", False):
             eval_num_envs_per_stage = (
@@ -1911,11 +1920,20 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             "env.eval.total_num_envs // env_world_size // rollout.pipeline_stage_num must be divisible by the group size"
         )
+        eval_execute_steps = cfg.env.eval.get("execute_steps", None)
+        if eval_execute_steps is not None:
+            assert 1 <= eval_execute_steps <= cfg.actor.model.num_action_chunks, (
+                "env.eval.execute_steps must be in [1, actor.model.num_action_chunks], "
+                f"got {eval_execute_steps} with "
+                f"num_action_chunks={cfg.actor.model.num_action_chunks}"
+            )
         assert (
-            cfg.env.eval.max_steps_per_rollout_epoch % cfg.actor.model.num_action_chunks
+            cfg.env.eval.max_steps_per_rollout_epoch
+            % (eval_execute_steps or cfg.actor.model.num_action_chunks)
             == 0
         ), (
-            "env.eval.max_steps_per_rollout_epoch must be divisible by actor.model.num_action_chunks"
+            "env.eval.max_steps_per_rollout_epoch must be divisible by "
+            "env.eval.execute_steps (or actor.model.num_action_chunks when it is unset)"
         )
     return cfg
 

@@ -9,7 +9,8 @@
 # a success. Clicking the left thumbstick discards the take in progress (see
 # r2_episode below). Side grips move the arms, the
 # index triggers (or X/Y and A/B) operate the grippers, and the thumbsticks
-# drive the chassis. The arms stay where they are between takes. Each arm
+# drive the chassis. After each saved take the robot returns to the start
+# pose in override_cfg. Each arm
 # follows its own controller, so one-handed takes can leave the other
 # controller on the desk.
 defaults:
@@ -69,12 +70,17 @@ env:
       control_threshold: 0.85
       gripper_trigger: trigger
       gripper_close_threshold: 0.5
+      # The gripper buttons act whether or not a side grip is squeezed, so
+      # the gripper can be staged (open, close, open) before taking the arm.
+      gripper_while_idle: true
       position_scale: 1.0
       rotation_scale: 0.85
       rotation_delta_frame: operator
       ik_backtrack_attempts: 3
       max_tick_s: 0.25
-      max_stale_s: 0.3
+      # The VR publisher repeats one frame for ~0.35 s every few seconds;
+      # a shorter limit drops both controllers and aborts the take.
+      max_stale_s: 0.6
       # Menu buttons start and discard takes, so yaw is calibrated once at start.
       calibration:
         button: ""
@@ -122,8 +128,18 @@ env:
       step_frequency: 30.0
       max_num_steps: 10000
       manual_episode_control_only: true
-      reset_on_init: false
-      reset_on_episode: false
+      # Start every take from the same pose: at startup and after each
+      # saved take the arms, head, and grippers move here. Radians, from
+      #   left  arm (deg): [-33.6, 62.4, 28.2, -61.7, -53.3, 48.3, -34.4]
+      #   right arm (deg): [-36.4, -68.8, 28.1, 61.6, -64.4, 49.7, 34.3]
+      #   head (deg):      [0.4, -39.1]
+      reset_on_init: true
+      reset_on_episode: true
+      reset_joint_qpos: [-0.5864, 1.0891, 0.4922, -1.0769, -0.9303, 0.843, -0.6004,
+                         -0.6353, -1.2008, 0.4904, 1.0751, -1.124, 0.8674, 0.5986]
+      reset_neck_qpos: [0.007, -0.6824]
+      reset_gripper_position: 1.0
+      reset_duration: 3.0
       enable_camera_player: false
       truncate_on_fault_recovery: true
       joint_step_limits: [0.045, 0.045, 0.045, 0.045, 0.05, 0.05, 0.05]

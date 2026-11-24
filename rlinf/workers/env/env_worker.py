@@ -170,9 +170,9 @@ class EnvWorker(Worker):
             )
         self.n_eval_chunk_steps = 0
         if self.enable_eval:
-            self.n_eval_chunk_steps = (
-                self.cfg.env.eval.max_steps_per_rollout_epoch
-                // self.model_cfg.num_action_chunks
+            self.n_eval_chunk_steps = self.cfg.env.eval.max_steps_per_rollout_epoch // (
+                self.cfg.env.eval.get("execute_steps", None)
+                or self.model_cfg.num_action_chunks
             )
         if self.enable_train:
             self.train_prev_done: list[torch.Tensor] = [

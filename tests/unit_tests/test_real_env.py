@@ -5990,6 +5990,46 @@ def test_lekiwi_stops_before_camera_retries_and_error(monkeypatch):
             env.close()
 
 
+def _chunk_env(execute_steps):
+    """A RealEnv whose step() is the only stand-in, so chunk_step runs as shipped."""
+    from rlinf.envs.real.env import RealWorldEnv
+
+    env = object.__new__(RealWorldEnv)
+    env.cfg = OmegaConf.create(
+        {} if execute_steps is None else {"execute_steps": execute_steps}
+    )
+    env.num_envs = 1
+    env.auto_reset = False
+    env.ignore_terminations = False
+    env.env = SimpleNamespace(envs=[])
+    env.stepped = []
+
+    def step(actions, auto_reset=False):
+        env.stepped.append(np.asarray(actions).copy())
+        return (
+            {"main_images": None},
+            torch.zeros(1),
+            torch.zeros(1, dtype=torch.bool),
+            torch.zeros(1, dtype=torch.bool),
+            {},
+        )
+
+    env.step = step
+    return env
+
+
+@pytest.mark.parametrize(("execute_steps", "expected"), [(None, 8), (3, 3), (20, 8)])
+def test_real_env_chunk_step_executes_only_the_configured_head(execute_steps, expected):
+    env = _chunk_env(execute_steps)
+    chunk = np.arange(8, dtype=np.float32).reshape(1, 8, 1).repeat(2, axis=2)
+
+    obs_list, rewards, terminations, truncations, infos_list = env.chunk_step(chunk)
+
+    assert [float(a[0, 0]) for a in env.stepped] == list(range(expected))
+    assert len(obs_list) == len(infos_list) == expected
+    assert rewards.shape == terminations.shape == truncations.shape == (1, expected)
+
+
 def test_record_video_skips_frames_a_chunk_did_not_render(tmp_path):
     from rlinf.envs.wrappers.record_video import RecordVideo
 
@@ -6623,3 +6663,299 @@ def test_arx5_collection_preserves_pico_control_and_calibration_defaults(monkeyp
         assert reader.calibration_threshold == 0.5
         np.testing.assert_array_equal(reader.head_forward_axis, [0, 0, -1])
         np.testing.assert_array_equal(reader.base_position, [0, 0, 0])
+
+
+def test_r2_policy_max_joint_step_bounds_each_commanded_step():
+    """A policy's absolute joint targets advance at most the bound per step.
+
+    The streamed setpoints that reach the controller never run further from
+    the starting joints than the steps sent so far allow, however far away
+    the policy's target is.
+    """
+    import time
+
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    step, steps = 0.02, 3
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "policy_max_joint_step": step,
+                "reset_on_init": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            q0 = env._get_observation()["state"]["arm_joint_position"].copy()
+            action = np.zeros(env.action_space.shape, dtype=np.float32)
+            action[0:7] = q0[0:7] + 0.3
+            action[8:15] = q0[7:14] - 0.3
+            action[7] = action[15] = 1.0
+            with controller.lock:
+                controller.frames.clear()
+            for _ in range(steps):
+                env.step(action)
+                time.sleep(0.2)
+            with controller.lock:
+                frames = [np.asarray(f[1], dtype=np.float64) for f in controller.frames]
+            arm = slice(len(controller.WAIST), len(controller.WAIST) + 14)
+            moved = np.stack([f[arm] for f in frames]) - q0
+            assert np.abs(moved).max() <= steps * step + 1e-4
+            assert moved[-1, 0] > 0 and moved[-1, 7] < 0
+        finally:
+            env.close()
+
+
+def test_r2_policy_max_joint_offset_keeps_arms_near_the_episode_start():
+    """However many steps a far target gets, the arms stay in the start band."""
+    import time
+
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    band = 0.05
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "policy_max_joint_step": 0.02,
+                "policy_max_joint_offset": band,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            q0 = env.reset()[0]["state"]["arm_joint_position"].copy()
+            action = np.zeros(env.action_space.shape, dtype=np.float32)
+            action[0:7] = q0[0:7] + 0.3
+            action[8:15] = q0[7:14] - 0.3
+            action[7] = action[15] = 1.0
+            for _ in range(6):
+                env.step(action)
+                time.sleep(0.1)
+            with controller.lock:
+                frames = [np.asarray(f[1], dtype=np.float64) for f in controller.frames]
+            arm = slice(len(controller.WAIST), len(controller.WAIST) + 14)
+            moved = np.stack([f[arm] for f in frames]) - q0
+            # The setpoint stream may overshoot a target by less than one
+            # step while it settles; it never runs on toward the far target.
+            assert np.abs(moved).max() <= band + 0.02
+            assert np.abs(moved[-1]).max() <= band + 0.02
+            assert moved[-1, 0] > band / 2 and moved[-1, 7] < -band / 2
+        finally:
+            env.close()
+
+
+def test_r2_reset_moves_arms_head_and_grippers_to_the_start_pose():
+    """A reset brings the arms, the head, and the grippers to the start pose."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    arms = [-0.5864, 1.0891, 0.4922, -1.0769, -0.9303, 0.843, -0.6004]
+    arms += [-0.6353, -1.2008, 0.4904, 1.0751, -1.124, 0.8674, 0.5986]
+    neck = [0.007, -0.6824]
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "reset_on_init": False,
+                "reset_on_episode": True,
+                "reset_joint_qpos": arms,
+                "reset_neck_qpos": neck,
+                "reset_gripper_position": 1.0,
+                "reset_duration": 0.2,
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(enable_base=False, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            with controller.lock:
+                for name in ("J_LeftGripper", "J_RightGripper"):
+                    controller.joints[name] = 0.0
+            obs, _ = env.reset()
+            state = obs["state"]
+            assert np.allclose(state["arm_joint_position"], arms, atol=1e-3)
+            # Fully open, as far as each gripper's minimum closure allows.
+            host = env.robot.child("left").child("arm").owner
+            widest = 1.0 - np.asarray(host.gripper_min_closure)
+            assert np.allclose(state["gripper_position"], widest, atol=1e-3)
+            with controller.lock:
+                measured_neck = [controller.joints[j] for j in controller.neck]
+            assert np.allclose(measured_neck, neck, atol=1e-3)
+        finally:
+            env.close()
+
+
+def test_r2_pico_gripper_buttons_work_without_a_squeezed_grip():
+    """The trigger and the face buttons drive the grippers while the arm idles."""
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.transports import pico as transport
+
+    with mocked_sdks():
+        raw = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "manual_episode_control_only": True,
+                "reset_on_init": False,
+                "reset_on_episode": False,
+            },
+            worker_info=None,
+            robot_info=_robot_info(
+                R2Config(node_rank=0, enable_base=False, cameras=[])
+            ),
+            env_idx=0,
+        )
+        env = build_stack(
+            raw,
+            {
+                "no_gripper": False,
+                "teleop": [
+                    {"pico": {"drives": "left"}},
+                    {"pico": {"drives": "right"}},
+                ],
+                "pico": {
+                    "zmq_addr": "tcp://x:1",
+                    "gripper_trigger": "trigger",
+                    "gripper_while_idle": True,
+                    "right": {"gripper_close_button": "A", "gripper_open_button": "B"},
+                },
+                "r2_episode": {"wait_for_record_button": False},
+            },
+        )
+        zmq = transport.zmq
+
+        def tick(frame):
+            zmq.frame = frame
+            time.sleep(0.05)
+            return env.step(np.zeros(env.action_space.shape, dtype=np.float32))[-1]
+
+        try:
+            zmq.frame = pico_packet()
+            env.reset()
+            # No grip held: the trigger still closes the right gripper.
+            for _ in range(5):
+                info = tick(pico_packet(right={"trigger": 1.0}))
+            assert float(info["accepted_action"][15]) == pytest.approx(0.0, abs=1e-3)
+            for _ in range(5):
+                info = tick(pico_packet({"B": True}))
+            assert float(info["accepted_action"][15]) == pytest.approx(1.0, abs=1e-3)
+        finally:
+            env.close()
+
+
+def test_r2_pico_saved_take_returns_to_the_start_pose_and_stays():
+    """After a saved take the reset pose holds; teleop does not pull the arm back."""
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.arms.r2 import R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS
+    from rlinf.robotics.parts.transports import pico as transport
+
+    rest = np.concatenate([R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS]).astype(float)
+    with mocked_sdks():
+        raw = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "manual_episode_control_only": True,
+                "reset_on_init": False,
+                "reset_on_episode": True,
+                "reset_joint_qpos": rest.tolist(),
+                "reset_duration": 0.2,
+            },
+            worker_info=None,
+            robot_info=_robot_info(
+                R2Config(node_rank=0, enable_base=False, cameras=[])
+            ),
+            env_idx=0,
+        )
+        env = build_stack(
+            raw,
+            {
+                "no_gripper": False,
+                "teleop": [
+                    {"pico": {"drives": "left"}},
+                    {"pico": {"drives": "right"}},
+                ],
+                "pico": {"zmq_addr": "tcp://x:1"},
+                "r2_episode": {
+                    "wait_for_record_button": False,
+                    "button_debounce_s": 0.0,
+                },
+            },
+        )
+        zmq = transport.zmq
+
+        def tick(frame):
+            zmq.frame = frame
+            time.sleep(0.05)
+            return env.step(np.zeros(env.action_space.shape, dtype=np.float32))
+
+        def right_arm():
+            return raw._get_observation()["state"]["arm_joint_position"][7:14]
+
+        try:
+            zmq.frame = pico_packet()
+            env.reset()
+            tick(pico_packet())
+            assert (
+                tick(pico_packet({"right_menu_button": True}))[-1]["keyboard_event"]
+                == "start"
+            )
+            # Take the grip, then move the controller forward from there.
+            for _ in range(3):
+                tick(pico_packet(right={"grip": 1.0}))
+            for _ in range(15):
+                tick(pico_packet(right={"grip": 1.0, "position": [0.0, 0.0, -0.06]}))
+            moved = right_arm().copy()
+            assert np.abs(moved - rest[7:14]).max() > 0.02
+            tick(pico_packet())
+            info = tick(pico_packet({"right_menu_button": True}))[-1]
+            assert info["keyboard_event"] == "end_success"
+
+            env.reset()
+            assert np.allclose(right_arm(), rest[7:14], atol=1e-2)
+            for _ in range(10):
+                tick(pico_packet())
+            time.sleep(0.2)
+            assert np.allclose(right_arm(), rest[7:14], atol=1e-2)
+        finally:
+            env.close()
