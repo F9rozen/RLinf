@@ -207,7 +207,7 @@ R2_RIGHT_READY_QPOS = np.array(
     [-0.35, -0.20, 1.00, 0.70, 0.0, -0.30, 0.0], dtype=np.float32
 )
 
-_R2_WAIST_URDF_CHAIN: tuple[tuple[np.ndarray, np.ndarray], ...] = (
+R2_WAIST_URDF_CHAIN: tuple[tuple[np.ndarray, np.ndarray], ...] = (
     (np.array([0.0, 0.073, 0.345]), np.array([0.0, -1.0, 0.0])),
     (np.array([0.0, 0.0, 0.34]), np.array([0.0, 1.0, 0.0])),
     (np.array([0.0, 0.0, 0.3]), np.array([0.0, -1.0, 0.0])),
@@ -215,7 +215,7 @@ _R2_WAIST_URDF_CHAIN: tuple[tuple[np.ndarray, np.ndarray], ...] = (
     (np.array([0.056, 0.0, 0.065]), np.array([0.0, 0.0, 1.0])),
 )
 
-_R2_LEFT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], ...] = (
+R2_LEFT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], ...] = (
     ("fixed", np.array([0.0, 0.0925, 0.242]), np.zeros(3), np.zeros(3)),
     ("rev", np.array([0.0, 0.0229, 0.0]), np.zeros(3), np.array([0.0, 1.0, 0.0])),
     ("rev", np.array([-0.0594, 0.058, 0.0]), np.zeros(3), np.array([1.0, 0.0, 0.0])),
@@ -245,7 +245,7 @@ _R2_LEFT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], .
     ("fixed", np.array([0.0, 0.0, 0.122]), np.array([0.0, 0.0, -1.57]), np.zeros(3)),
 )
 
-_R2_RIGHT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], ...] = (
+R2_RIGHT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], ...] = (
     ("fixed", np.array([0.0, -0.0925, 0.242]), np.zeros(3), np.zeros(3)),
     ("rev", np.array([0.0, -0.0229, 0.0]), np.zeros(3), np.array([0.0, 1.0, 0.0])),
     ("rev", np.array([-0.0594, -0.058, 0.0]), np.zeros(3), np.array([1.0, 0.0, 0.0])),
@@ -310,7 +310,7 @@ def _compile_arm_urdf_chain(
     return tuple(rev_steps), p_tip_off, R_tip_off
 
 
-_COMPILED_WAIST_CHAIN = _compile_waist_urdf_chain(_R2_WAIST_URDF_CHAIN)
+_COMPILED_WAIST_CHAIN = _compile_waist_urdf_chain(R2_WAIST_URDF_CHAIN)
 _WAIST_ZERO_OFFSET: np.ndarray = sum(
     (xyz for xyz, _, _ in _COMPILED_WAIST_CHAIN), np.zeros(3, dtype=np.float64)
 )
@@ -322,8 +322,8 @@ _COMPILED_ARM_CHAINS: dict[
         np.ndarray,
     ],
 ] = {
-    "left": _compile_arm_urdf_chain(_R2_LEFT_ARM_URDF_CHAIN),
-    "right": _compile_arm_urdf_chain(_R2_RIGHT_ARM_URDF_CHAIN),
+    "left": _compile_arm_urdf_chain(R2_LEFT_ARM_URDF_CHAIN),
+    "right": _compile_arm_urdf_chain(R2_RIGHT_ARM_URDF_CHAIN),
 }
 
 

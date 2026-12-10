@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -25,6 +26,10 @@ from rlinf.envs.sim.mujoco_warp.task import TaskWrapper
 from rlinf.envs.sim.mujoco_warp.world import MjWarpWorld
 
 __all__ = ["TASK_SPECS", "LocomotionTask", "TaskSpec"]
+
+_ASSETS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets"
+)
 
 
 class TaskSpec:
@@ -129,6 +134,14 @@ class LocomotionTask(TaskWrapper):
     def __init__(self, spec: TaskSpec, seed: int) -> None:
         self.spec = spec
         self.seed = int(seed)
+
+    def build_mj_model(self) -> object:
+        """Load the task's MJCF from the package assets."""
+        import mujoco
+
+        return mujoco.MjModel.from_xml_path(
+            os.path.join(_ASSETS_DIR, self.spec.xml_file)
+        )
 
     def obs_dim(self, world: MjWarpWorld) -> int:
         """Return ``(nq - obs_qpos_skip) + nv``."""

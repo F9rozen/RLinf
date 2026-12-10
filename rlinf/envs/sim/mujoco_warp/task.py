@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Optional
 
 import numpy as np
 import torch
@@ -33,6 +34,25 @@ class TaskWrapper(ABC):
     the observation, reward, and termination. ``reset`` writes the initial
     state of the selected worlds after those worlds have been cleared.
     """
+
+    @abstractmethod
+    def build_mj_model(self) -> object:
+        """Return the native ``MjModel`` the task's world steps."""
+
+    def action_bounds(self, world: MjWarpWorld) -> tuple[np.ndarray, np.ndarray]:
+        """Return the policy action bounds; the actuator control range by default."""
+        return (
+            world.ctrl_low.detach().cpu().numpy(),
+            world.ctrl_high.detach().cpu().numpy(),
+        )
+
+    def episode_metrics(self, world: MjWarpWorld) -> dict[str, torch.Tensor]:
+        """Return per-world metrics the env adds to ``infos["episode"]`` each step."""
+        return {}
+
+    def render_camera(self) -> Optional[str]:
+        """Return the model camera that renders video, or ``None`` to track body 1."""
+        return None
 
     @abstractmethod
     def obs_dim(self, world: MjWarpWorld) -> int:

@@ -13,19 +13,16 @@
 # limitations under the License.
 
 import copy
-import os
 from typing import Any, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from rlinf.envs.sim.mujoco_warp.tasks.locomotion import TASK_SPECS, LocomotionTask
+from rlinf.envs.sim.mujoco_warp.tasks import make_task
 from rlinf.envs.sim.mujoco_warp.world import MjWarpWorld
 
 __all__ = ["MujocoWarpEnv"]
-
-_ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
 def _cfg_get(cfg: Any, key: str, default: Any) -> Any:
@@ -37,11 +34,12 @@ def _cfg_get(cfg: Any, key: str, default: Any) -> Any:
 
 
 class MujocoWarpEnv(gym.Env):
-    """Batched MuJoCo Warp locomotion env compatible with the EnvWorker chunk API.
+    """Batched MuJoCo Warp env compatible with the EnvWorker chunk API.
 
-    Physics lives on ``MjWarpWorld``. Reward, termination, and the initial
-    state come from ``LocomotionTask``. Observations contain ``states`` and,
-    when video is enabled, an ``images`` batch.
+    Physics lives on ``MjWarpWorld``. The model, reward, termination, and
+    initial state come from the task that ``task_name`` selects, configured
+    by ``task_cfg``. Observations contain ``states`` and, when video is
+    enabled, an ``images`` batch.
 
     Args:
         cfg: Task, simulation, reset, reward, and video configuration.
@@ -70,12 +68,6 @@ class MujocoWarpEnv(gym.Env):
             raise ValueError(f"num_envs must be positive, got {self.num_envs}.")
 
         self.task_name = str(_cfg_get(cfg, "task_name", "half_cheetah"))
-        if self.task_name not in TASK_SPECS:
-            raise ValueError(
-                f"Unknown mujoco_warp task {self.task_name!r}. "
-                f"Available tasks: {list(TASK_SPECS.keys())}"
-            )
-        spec = TASK_SPECS[self.task_name]
 
         env_seed = int(_cfg_get(cfg, "seed", 0))
         self.seed = env_seed + int(seed_offset)
@@ -121,23 +113,25 @@ class MujocoWarpEnv(gym.Env):
                 f"MujocoWarpEnv supports only CPU and CUDA devices, got {self.device}."
             )
 
-        xml_path = os.path.join(_ASSETS_DIR, spec.xml_file)
-        self.world = MjWarpWorld.from_xml(xml_path, self.num_envs, self.device)
-        self.task = LocomotionTask(spec, seed=self.seed)
+        task_cfg = _cfg_get(cfg, "task_cfg", None)
+        task_cfg = {} if task_cfg is None else dict(task_cfg)
+        self.task = make_task(self.task_name, self.seed, task_cfg)
+        self.world = MjWarpWorld.from_model(
+            self.task.build_mj_model(), self.num_envs, self.device
+        )
         self.obs_dim = self.task.obs_dim(self.world)
-        self.action_dim = self.world.nu
+        action_low, action_high = self.task.action_bounds(self.world)
+        self.action_dim = int(action_low.shape[0])
         self.frame_dt = self.world.timestep * self.task.frame_skip()
         self.metadata = {
             "render_modes": ["rgb_array"],
             "render_fps": int(round(1.0 / self.frame_dt)),
         }
-        ctrl_low = self.world.ctrl_low.detach().cpu().numpy()
-        ctrl_high = self.world.ctrl_high.detach().cpu().numpy()
         self.observation_space = gym.spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32
         )
         self.action_space = gym.spaces.Box(
-            low=ctrl_low, high=ctrl_high, dtype=np.float32
+            low=action_low, high=action_high, dtype=np.float32
         )
 
         self._np_generator = np.random.default_rng(seed=self.seed)
@@ -247,6 +241,11 @@ class MujocoWarpEnv(gym.Env):
             mj_model, height=self._render_height, width=self._render_width
         )
         self._render_camera = mujoco.MjvCamera()
+        camera_name = self.task.render_camera()
+        if camera_name is not None:
+            self._render_camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
+            self._render_camera.fixedcamid = mj_model.camera(camera_name).id
+            return
         self._render_camera.type = mujoco.mjtCamera.mjCAMERA_TRACKING
         self._render_camera.trackbodyid = 1
         self._render_camera.distance = 3.0
@@ -404,6 +403,7 @@ class MujocoWarpEnv(gym.Env):
             "episode": {
                 "return": ep_returns,
                 "episode_len": ep_lengths,
+                **self.task.episode_metrics(self.world),
             }
         }
         if self.ignore_terminations:

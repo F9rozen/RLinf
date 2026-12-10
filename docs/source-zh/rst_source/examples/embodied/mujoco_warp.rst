@@ -7,7 +7,7 @@ MuJoCo Warp 强化学习
 
    MuJoCo Warp 批量仿真的三个 humanoid（图片来源：`MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`__）。
 
-本页介绍如何用 PPO 在五个经典 MuJoCo 运动控制任务上训练 MLP policy，并说明这些任务如何定义、维度、安装方法、启动命令和验证结果。`MuJoCo Warp (MJWarp) <https://github.com/google-deepmind/mujoco_warp>`__ 在 NVIDIA GPU 上把一个 RLinf env worker 里的全部 world 一起推进。每个物理子步是一次批量调用，一个控制步会按该任务的 frame skip 重复这次调用：half_cheetah、ant、humanoid 为 5，hopper、walker2d 为 4。
+本页介绍如何用 PPO 在五个经典 MuJoCo 运动控制任务和一个 R2 双臂拧魔方任务上训练 MLP policy，并说明这些任务如何定义、维度、安装方法、启动命令和验证结果。`MuJoCo Warp (MJWarp) <https://github.com/google-deepmind/mujoco_warp>`__ 在 NVIDIA GPU 上把一个 RLinf env worker 里的全部 world 一起推进。每个物理子步是一次批量调用，一个控制步会按该任务的 frame skip 重复这次调用：half_cheetah、ant、humanoid 为 5，hopper、walker2d 为 4。
 
 概览
 ----
@@ -30,7 +30,7 @@ MuJoCo Warp 强化学习
    .. grid-item-card:: 任务
       :text-align: center
 
-      half_cheetah · hopper · walker2d · ant · humanoid
+      half_cheetah · hopper · walker2d · ant · humanoid · r2_rubiks_cube
 
    .. grid-item-card:: 硬件
       :text-align: center
@@ -73,6 +73,10 @@ MuJoCo Warp 强化学习
      - 45
      - 17
      - 躯干高度异常或状态包含非有限值。
+   * - ``r2_rubiks_cube``
+     - 56
+     - 16
+     - 任务成功、魔方下落超过 10 cm，或状态包含非有限值。
 
 上表五个名字是本配方自带的运动控制任务。一个 env worker 里的全部 world 共用一份批量物理状态，可加载 MJCF 或已编译的 MuJoCo 模型，在每个物理子步把所有 world 一起推进。奖励、终止条件和初始状态由任务封装层提供；奖励形式相同的新任务只需注册新的任务配置与 MJCF，观测或奖励不同时则按 ``task_name`` 定义对应的任务封装。
 
@@ -101,6 +105,30 @@ half_cheetah、hopper、walker2d 的奖励项与 Gymnasium MuJoCo v4 相同。�
 ant 的控制代价权重是 ``5e-4``\ ，前向速度取根部 x 轴。Gymnasium Ant-v4 的权重是 ``0.5``\ ，速度取躯干质心。
 
 humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``reward_scale`` 之前，奖励为 ``1.25 + root_x_velocity - 0.1 * ||ctrl||^2``\ 。Gymnasium Humanoid-v4 的观测是 376 维，奖励为 ``5.0 + 1.25 * 质心速度 - 0.1 * ||ctrl||^2``\ 。
+
+R2 拧魔方
+~~~~~~~~~
+
+``r2_rubiks_cube`` 以 30 Hz（与 R2 数据集相同）运行 Robbyant R2 的轻量代理模型。代理模型保留 R2 两条 7 自由度手臂的关节名、肩部安装位姿、臂长和关节限位，连杆用胶囊体表示，每条手臂末端是一个平行夹爪，TCP 与 R2 的正运动学一致。
+
+如需仿真真实机器人，把 ``env.train.task_cfg.robot_urdf`` 和 ``env.eval.task_cfg.robot_urdf`` 设为 R2 双夹爪 URDF 的路径，例如 ``R2_PVT1_with_dual_gripper_v2_local.urdf``。机器人随即使用 URDF 中的网格、碰撞球、连杆夹爪和相机，头部低头朝向桌面。
+
+每个回合开始时，魔方夹在左手中，右手位于魔方上方。右手抓住顶面并旋转 90 度，左手保持固定；随后右手改抓魔方中间层，左手松开。``env/twist_once`` 记录是否完成旋转，``env/success_once`` 记录是否完成换手。
+
+魔方的六个面各有一个旋转关节。某个面转过 8 度后，另外两个轴上的面会被锁住，直到这次旋转稳定下来。每到 90 度的整数倍附近，止动力矩会把面拉回到位，避免魔方停在歪斜的位置。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - 字段
+     - 说明
+   * - 观测
+     - 先是 R2 数据集的 34 维状态（双臂关节、夹爪开合和两侧 TCP 位姿），再是魔方位姿、各面角度、旋转进度、当前阶段，以及双手相对抓取点的偏移。
+   * - 动作
+     - 依次为左臂关节、左夹爪、右臂关节、右夹爪。默认 ``action_mode: delta``，每步关节目标最多移动 ``max_joint_step``；``absolute`` 直接使用关节目标和夹爪开合，与 R2 数据集的记录方式一致。
+   * - 奖励
+     - 接近、抓取、旋转各有稠密奖励，换手完成后再给额外奖励；可用 ``reward_scale`` 缩放。
 
 .. note::
 
@@ -138,6 +166,9 @@ humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``rewa
          * - MLP + PPO
            - ``examples/embodiment/config/mujoco_warp_ppo_mlp.yaml``\ （环境：``env/mujoco_warp.yaml``）
            - ``mujoco_warp_ppo_mlp``
+         * - MLP + PPO，R2 魔方
+           - ``examples/embodiment/config/mujoco_warp_r2_rubiks_cube_ppo_mlp.yaml``\ （环境：``env/mujoco_warp_r2_rubiks_cube.yaml``）
+           - ``mujoco_warp_r2_rubiks_cube_ppo_mlp``
 
       在仓库根目录启动默认的 ``half_cheetah`` 配方：
 
@@ -152,6 +183,12 @@ humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``rewa
          bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp \
              env.train.task_name=humanoid env.eval.task_name=humanoid \
              actor.model.obs_dim=45 actor.model.action_dim=17
+
+      启动 R2 拧魔方任务：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh mujoco_warp_r2_rubiks_cube_ppo_mlp
 
       可根据 GPU 显存调整 ``env.train.total_num_envs``、``actor.micro_batch_size`` 和 ``actor.global_batch_size``。
 
@@ -176,6 +213,8 @@ humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``rewa
      - 两个并行 world 在一张 NVIDIA GPU 上完成 rollout、优势计算和一次 PPO 更新。
    * - 20-step PPO 配方
      - 在单张 A800 上，``env/return`` 从第 1 步的 -268.66 增至第 20 步的 867.35；``eval/env/return`` 在第 10 步和第 20 步分别为 726.50 和 1246.81。
+   * - R2 魔方任务
+     - 在单张 A800 上，脚本化的关节空间专家策略在 8 个 world 中全部完成旋转和换手。128 个 world 的 3 epoch PPO 训练可以跑通，但成功率仍为 0，这个任务需要更长时间的训练。
 
 视频录制默认关闭。通过以下命令为评估启用录像：
 

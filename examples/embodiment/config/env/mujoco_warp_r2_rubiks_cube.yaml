@@ -1,0 +1,42 @@
+env_type: mujoco_warp
+task_name: r2_rubiks_cube
+device: cuda
+
+total_num_envs: null
+group_size: 1
+# 10 s at the task's 30 Hz control rate.
+max_steps_per_rollout_epoch: 300
+max_episode_steps: 300
+
+seed: 42
+auto_reset: true
+ignore_terminations: false
+use_rel_reward: false
+reward_scale: 0.1
+use_fixed_reset_state_ids: false
+use_ordered_reset_state_ids: false
+specific_reset_id: null
+is_eval: false
+render_width: 480
+render_height: 480
+
+# Fields of R2RubiksCubeConfig; unset fields keep their defaults.
+task_cfg:
+  # Path of an R2 dual-gripper URDF (for example R2_PVT1_with_dual_gripper_v2_local.urdf);
+  # null simulates the capsule proxy built from R2's kinematics.
+  robot_urdf: null
+  action_mode: delta
+  max_joint_step: 0.05
+  turn_direction: 1
+  right_reset_noise: 0.05
+  cube_reset_noise: 0.003
+  terminate_on_success: true
+  mechanism:
+    lock_angle: 0.14
+    release_angle: 0.035
+    detent_window: 0.26
+    detent_torque: 0.03
+
+video_cfg:
+  save_video: false
+  video_base_dir: ${runner.logger.log_path}/video/train

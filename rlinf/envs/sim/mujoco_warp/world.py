@@ -46,6 +46,9 @@ class MjWarpWorld:
     ``model`` and ``data`` are the underlying MuJoCo Warp objects.
     ``mj_model`` is the native MuJoCo model.
 
+    Contact and constraint buffers follow the model's ``<size nconmax njmax>``
+    per world, and MuJoCo Warp's defaults when those are unset.
+
     Args:
         mj_model: Native model. A PGS solver is replaced with CG.
         num_envs: Number of parallel worlds.
@@ -78,7 +81,12 @@ class MjWarpWorld:
 
         with wp.ScopedDevice(self._wp_device):
             self.model = mjw.put_model(mj_model)
-            self.data = mjw.make_data(mj_model, nworld=self.num_envs)
+            self.data = mjw.make_data(
+                mj_model,
+                nworld=self.num_envs,
+                nconmax=mj_model.nconmax if mj_model.nconmax > 0 else None,
+                njmax=mj_model.njmax if mj_model.njmax > 0 else None,
+            )
 
         self._qpos = wp.to_torch(self.data.qpos)
         self._qvel = wp.to_torch(self.data.qvel)
