@@ -219,6 +219,17 @@ class R2Env(gym.Env):
         self.hardware = get_hardware_config(
             R2Config, robot_info, is_dummy=config.is_dummy
         )
+        self._unlocked_pre_probe = False
+        if not self.config.is_dummy and getattr(
+            self.hardware, "unlock_on_connect", False
+        ):
+            from rlinf.robotics.parts.arms.r2 import unlock_r2_robot
+
+            if not unlock_r2_robot():
+                raise RuntimeError(
+                    "R2 is still faulted after unlock_r2_robot(); refusing to connect."
+                )
+            self._unlocked_pre_probe = True
         if self.hardware.body_dof in (None, "auto") or (
             self.hardware.end_effector_type in (None, "auto")
         ):
@@ -305,6 +316,10 @@ class R2Env(gym.Env):
             recovery_cooldown_window=hardware.recovery_cooldown_window,
             motion_profile=hardware.motion_profile,
             gripper_min_closure=hardware.gripper_min_closure,
+            unlock_on_connect=(
+                bool(getattr(hardware, "unlock_on_connect", False))
+                and not self._unlocked_pre_probe
+            ),
             env_idx=self.env_idx,
             node_rank=controller_node_rank,
             worker_rank=self.env_worker_rank,

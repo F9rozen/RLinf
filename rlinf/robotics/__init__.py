@@ -12,19 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public API for robot parts, composition, placement, and discovery.
-
-Connections manage deferred hardware sessions. Robot parts add observation and
-action contracts, and robots compose those parts into named trees. Symbols are
-loaded lazily so importing this package does not require every vendor SDK.
-"""
+"""Public API for R2 robot parts, composition, placement, and discovery."""
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    # Provide static types for names exported through lazy __getattr__.
-    # Tests keep this list synchronized with _MODULE_GROUPS.
     from .adapters import (
         LegacyObservationAdapter,
         VectorActionAdapter,
@@ -61,32 +54,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .parts.mobility import MobileBase
     from .parts.views import MethodArm, MethodCamera, MethodEndEffector
     from .robot import Robot
-    from .robots import (
-        DOSW1Robot,
-        DOSW1RobotConfig,
-        DualARX5Config,
-        DualARX5Robot,
-        DualFrankaConfig,
-        DualFrankaRobot,
-        DualYamConfig,
-        DualYamRobot,
-        FrankaConfig,
-        FrankaRobot,
-        GimArmConfig,
-        GimArmRobot,
-        LeKiwiConfig,
-        LeKiwiRobot,
-        PiperConfig,
-        PiperRobot,
-        R2Config,
-        R2Robot,
-        SO101Config,
-        SO101Robot,
-        Turtle2Config,
-        Turtle2Robot,
-    )
+    from .robots import R2Config, R2Robot
 
-#: Public symbols grouped by defining module for lazy loading.
 _MODULE_GROUPS: dict[str, tuple[str, ...]] = {
     ".parts": (
         "Action",
@@ -105,36 +74,12 @@ _MODULE_GROUPS: dict[str, tuple[str, ...]] = {
         "SetpointStreamer",
     ),
     ".parts.arms": ("ARM_STATE_FIELDS", "Arm", "ArmState", "BaseArm"),
-    # Load each device category only when requested.
     ".parts.cameras": ("BaseCamera", "Camera", "CameraInfo"),
     ".parts.end_effectors": ("BaseGripper", "BaseHand", "EndEffector"),
     ".parts.mobility": ("MobileBase",),
     ".robot": ("Robot",),
     ".parts.views": ("MethodArm", "MethodCamera", "MethodEndEffector"),
-    ".robots": (
-        "DOSW1Robot",
-        "DOSW1RobotConfig",
-        "DualARX5Config",
-        "DualARX5Robot",
-        "DualFrankaConfig",
-        "DualFrankaRobot",
-        "DualYamConfig",
-        "DualYamRobot",
-        "FrankaConfig",
-        "FrankaRobot",
-        "GimArmConfig",
-        "GimArmRobot",
-        "LeKiwiConfig",
-        "LeKiwiRobot",
-        "PiperConfig",
-        "PiperRobot",
-        "R2Config",
-        "R2Robot",
-        "SO101Config",
-        "SO101Robot",
-        "Turtle2Config",
-        "Turtle2Robot",
-    ),
+    ".robots": ("R2Config", "R2Robot"),
     ".adapters": (
         "LegacyObservationAdapter",
         "VectorActionAdapter",
@@ -155,76 +100,12 @@ _MODULE_BY_NAME: dict[str, str] = {
     name: module for module, names in _MODULE_GROUPS.items() for name in names
 }
 
-__all__ = [
-    "ARM_STATE_FIELDS",
-    "Action",
-    "Arm",
-    "ArmState",
-    "BaseArm",
-    "BaseCamera",
-    "BaseGripper",
-    "BaseHand",
-    "Camera",
-    "CameraInfo",
-    "CommandBatch",
-    "Connection",
-    "ControllablePart",
-    "DOSW1Robot",
-    "DOSW1RobotConfig",
-    "DualARX5Config",
-    "DualARX5Robot",
-    "DualFrankaConfig",
-    "DualFrankaRobot",
-    "DualYamConfig",
-    "DualYamRobot",
-    "EndEffector",
-    "FaultLevel",
-    "Features",
-    "FrankaConfig",
-    "FrankaRobot",
-    "GimArmConfig",
-    "GimArmRobot",
-    "HealthStatus",
-    "JointGroupSpec",
-    "JointStream",
-    "LeKiwiConfig",
-    "LeKiwiRobot",
-    "LegacyObservationAdapter",
-    "MethodArm",
-    "MethodCamera",
-    "MethodEndEffector",
-    "MobileBase",
-    "MotionProfile",
-    "Observation",
-    "PartGroup",
-    "PiperConfig",
-    "PiperRobot",
-    "R2Config",
-    "R2Robot",
-    "Robot",
-    "RobotAutoConfig",
-    "RobotConfig",
-    "RobotDiscovery",
-    "RobotInfo",
-    "RobotPart",
-    "RobotRegistration",
-    "SO101Config",
-    "SO101Robot",
-    "SetpointStreamer",
-    "Turtle2Config",
-    "Turtle2Robot",
-    "VectorActionAdapter",
-    "VectorActionBinding",
-    "build_robot",
-    "register_robot",
-]
+__all__ = sorted(_MODULE_BY_NAME.keys())
 
-#: Discovery classes only exist once every robot module has registered itself.
 _DISCOVERY_NAMES = frozenset(_MODULE_GROUPS[".discovery"])
 
 
 def __getattr__(name: str) -> Any:
-    """Import the module owning ``name`` on first access."""
     module_name = _MODULE_BY_NAME.get(name)
     if module_name is None:
         raise AttributeError(name)

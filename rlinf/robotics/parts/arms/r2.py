@@ -21,8 +21,10 @@ setpoints stream to ``/robotic/servoj_data`` from a :class:`JointStream`.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
+import signal
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -141,7 +143,14 @@ R2_WAIST_JOINTS: tuple[str, ...] = (
 R2_LEFT_ARM_JOINTS: tuple[str, ...] = tuple(f"J_LeftArm{i}" for i in range(1, 8))
 R2_RIGHT_ARM_JOINTS: tuple[str, ...] = tuple(f"J_RightArm{i}" for i in range(1, 8))
 R2_NECK_JOINTS: tuple[str, ...] = ("J_NeckYaw", "J_NeckPitch")
-R2_GRIPPER_JOINTS: tuple[str, ...] = ("J_LeftGripper", "J_RightGripper")
+#: Names a gripper may carry in ``/robotic/joint_states``, left then right.
+R2_GRIPPER_JOINT_NAMES: tuple[tuple[str, ...], ...] = (
+    ("J_LeftGripper", "GripperL"),
+    ("J_RightGripper", "GripperR"),
+)
+R2_GRIPPER_JOINTS: tuple[str, ...] = tuple(
+    name for names in R2_GRIPPER_JOINT_NAMES for name in names
+)
 R2_HAND_FINGER_ORDER: tuple[str, ...] = (
     "little",
     "ring",
@@ -271,17 +280,6 @@ _R2_RIGHT_ARM_URDF_CHAIN: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], 
 )
 
 
-def _compile_waist_urdf_chain(
-    chain: tuple[tuple[np.ndarray, np.ndarray], ...],
-) -> tuple[tuple[np.ndarray, int, float], ...]:
-    compiled: list[tuple[np.ndarray, int, float]] = []
-    for xyz, axis in chain:
-        axis_idx = int(np.argmax(np.abs(axis)))
-        sign = float(axis[axis_idx])
-        compiled.append((np.asarray(xyz, dtype=np.float64), axis_idx, sign))
-    return tuple(compiled)
-
-
 def _compile_arm_urdf_chain(
     chain: tuple[tuple[str, np.ndarray, np.ndarray, np.ndarray], ...],
 ) -> tuple[
@@ -310,21 +308,63 @@ def _compile_arm_urdf_chain(
     return tuple(rev_steps), p_tip_off, R_tip_off
 
 
-_COMPILED_WAIST_CHAIN = _compile_waist_urdf_chain(_R2_WAIST_URDF_CHAIN)
-_WAIST_ZERO_OFFSET: np.ndarray = sum(
-    (xyz for xyz, _, _ in _COMPILED_WAIST_CHAIN), np.zeros(3, dtype=np.float64)
+#: Waist joints as chain steps; the nominal chain has no calibrated rpy.
+_R2_WAIST_STEPS = tuple(
+    ("rev", xyz, np.zeros(3), axis) for xyz, axis in _R2_WAIST_URDF_CHAIN
 )
-_COMPILED_ARM_CHAINS: dict[
-    str,
-    tuple[
-        tuple[tuple[np.ndarray, np.ndarray, bool, int, float], ...],
-        np.ndarray,
-        np.ndarray,
-    ],
-] = {
-    "left": _compile_arm_urdf_chain(_R2_LEFT_ARM_URDF_CHAIN),
-    "right": _compile_arm_urdf_chain(_R2_RIGHT_ARM_URDF_CHAIN),
-}
+
+#: Gripper-mount to TCP step, shared by both arms; the URDF defines it only
+#: for the right arm.
+#: Gripper-mount to TCP step, shared by both arms. The URDF's tip link sits
+#: 0.122 m out, but the controller's TCP is 8 mm inboard of it: at two wrist
+#: orientations on both arms, /robotic/tcp_data differs from the FK of the tip
+#: link by exactly 8 mm back along the tool axis.
+_R2_TCP_STEP = (
+    "fixed",
+    np.array([0.0, 0.0, 0.114]),
+    np.array([0.0, 0.0, -1.57]),
+    np.zeros(3),
+)
+
+
+_R2UrdfStep = tuple[str, np.ndarray, np.ndarray, np.ndarray]
+_R2RevSteps = tuple[tuple[np.ndarray, np.ndarray, bool, int, float], ...]
+
+
+def _compile_kinematics(
+    waist: tuple[_R2UrdfStep, ...], arms: Mapping[str, tuple[_R2UrdfStep, ...]]
+) -> tuple[_R2RevSteps, dict[str, tuple[_R2RevSteps, np.ndarray, np.ndarray]]]:
+    """Compile ``(waist_steps, {side: arm_chain})`` for the FK helpers."""
+    waist_steps, _, _ = _compile_arm_urdf_chain(waist)
+    return waist_steps, {
+        side: _compile_arm_urdf_chain(chain) for side, chain in arms.items()
+    }
+
+
+_KINEMATICS = _compile_kinematics(
+    _R2_WAIST_STEPS,
+    {"left": _R2_LEFT_ARM_URDF_CHAIN, "right": _R2_RIGHT_ARM_URDF_CHAIN},
+)
+_LOADED_URDF_XML: Optional[str] = None
+
+
+def load_r2_kinematics_from_urdf(urdf_xml: str) -> None:
+    """Use the waist and arm chains of ``urdf_xml`` for every FK and IK call.
+
+    A URDF that lacks a waist or arm joint the R2 chain needs is rejected and
+    the previous kinematics stay in effect.
+
+    Args:
+        urdf_xml: URDF text as published on ``/robot_description``.
+    """
+    from .r2_urdf import parse_r2_urdf_chains
+
+    global _KINEMATICS, _LOADED_URDF_XML
+    waist, arms = parse_r2_urdf_chains(urdf_xml)
+    _KINEMATICS = _compile_kinematics(
+        waist, {side: (*chain, _R2_TCP_STEP) for side, chain in arms.items()}
+    )
+    _LOADED_URDF_XML = str(urdf_xml)
 
 
 def _apply_cardinal_rot(R_mat: np.ndarray, axis_idx: int, angle: float) -> None:
@@ -405,20 +445,19 @@ def _compute_r2_waist_base_transform(
     q_waist: Optional[Sequence[float] | np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(p_waist, R_waist)`` at the top of the 5-DoF waist chain in ``base_link``."""
-    R_cur = np.eye(3, dtype=np.float64)
-    if q_waist is None:
-        return _WAIST_ZERO_OFFSET.copy(), R_cur
-    w = np.asarray(q_waist, dtype=np.float64).reshape(-1)
-    if not np.any(w):
-        return _WAIST_ZERO_OFFSET.copy(), R_cur
+    w = (
+        np.zeros(0, dtype=np.float64)
+        if q_waist is None
+        else np.asarray(q_waist, dtype=np.float64).reshape(-1)
+    )
     p_cur = np.zeros(3, dtype=np.float64)
-    w_n = w.size
-    for idx, (xyz, axis_idx, sign) in enumerate(_COMPILED_WAIST_CHAIN):
-        p_cur = p_cur + R_cur @ xyz
-        if idx < w_n:
-            val = float(w[idx])
-            if val != 0.0:
-                _apply_cardinal_rot(R_cur, axis_idx, sign * val)
+    R_cur = np.eye(3, dtype=np.float64)
+    for idx, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(_KINEMATICS[0]):
+        p_cur = p_cur + R_cur @ p_off
+        if has_rot:
+            R_cur = R_cur @ R_off
+        if idx < w.size and w[idx] != 0.0:
+            _apply_cardinal_rot(R_cur, axis_idx, sign * float(w[idx]))
     return p_cur, R_cur
 
 
@@ -439,7 +478,7 @@ def _compute_r2_arm_fk_and_jacobian_matrix(
     else:
         p_cur, R_cur = _compute_r2_waist_base_transform(q_waist)
 
-    rev_steps, p_tip_off, R_tip_off = _COMPILED_ARM_CHAINS[side]
+    rev_steps, p_tip_off, R_tip_off = _KINEMATICS[1][side]
     origins = np.empty((3, 7), dtype=np.float64)
     J_rot = np.empty((3, 7), dtype=np.float64)
     for i, (p_off, R_off, has_rot, axis_idx, sign) in enumerate(rev_steps):
@@ -899,6 +938,102 @@ R2_CAMERA_TOPICS: dict[str, dict[str, Any]] = {
 
 _SHARED_RFRAME_APP: Any = None
 _SHARED_RFRAME_LOCK = threading.Lock()
+
+_KINEMATICS_LOADED = False
+_KINEMATICS_LOCK = threading.Lock()
+
+
+def load_r2_kinematics_from_urdf_file(path: str) -> None:
+    """Use the chains of the URDF file at ``path`` for every FK and IK call.
+
+    Args:
+        path: Path of a URDF document, for example the variant the robot runs.
+
+    Raises:
+        OSError: If the file cannot be read.
+        ValueError: If the document is not an R2 URDF.
+    """
+    with open(path, encoding="utf-8") as handle:
+        load_r2_kinematics_from_urdf(handle.read())
+
+
+def fetch_r2_robot_description(timeout: float = 15.0) -> str:
+    """Subscribe to ``/robot_description`` (TRANSIENT_LOCAL) and return the URDF XML."""
+    import rclpy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+
+    if not rclpy.ok():
+        rclpy.init()
+    node = rclpy.create_node(f"rlinf_r2_robot_description_{os.getpid()}")
+    received: list[str] = []
+    try:
+        node.create_subscription(
+            String,
+            "/robot_description",
+            lambda msg: received.append(msg.data),
+            QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
+        deadline = time.monotonic() + float(timeout)
+        while not received and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.1)
+    finally:
+        node.destroy_node()
+    if not received:
+        raise RuntimeError(
+            f"R2 published no /robot_description within {timeout} s, so the "
+            "calibrated kinematics and URDF model cannot be loaded."
+        )
+    return str(received[0])
+
+
+def get_r2_robot_description_xml(
+    timeout: float = 15.0, *, refresh: bool = False
+) -> str:
+    """Return the cached URDF XML from ``/robot_description``, fetching if needed."""
+    global _KINEMATICS_LOADED
+    with _KINEMATICS_LOCK:
+        if _LOADED_URDF_XML is not None and not refresh:
+            return _LOADED_URDF_XML
+        urdf_xml = fetch_r2_robot_description(timeout=timeout)
+        load_r2_kinematics_from_urdf(urdf_xml)
+        _KINEMATICS_LOADED = True
+        return urdf_xml
+
+
+def _preload_r2_kinematics(
+    timeout: float = 15.0, urdf_path: Optional[str] = None
+) -> None:
+    """Load the kinematics once per process.
+
+    Listens to the robot's ``/robot_description`` topic by default (unless
+    ``urdf_path`` or ``R2_URDF_PATH`` is explicitly provided). Call it before
+    :func:`_get_shared_rframe_app`: once RFrame has opened its channels,
+    discovery of that latched topic takes several seconds.
+
+    Args:
+        timeout: Seconds to wait for ``/robot_description``.
+        urdf_path: Explicit URDF file, ahead of the environment and the topic.
+
+    Raises:
+        RuntimeError: If no description arrives within ``timeout`` seconds.
+    """
+    global _KINEMATICS_LOADED
+    with _KINEMATICS_LOCK:
+        if _KINEMATICS_LOADED:
+            return
+        path = urdf_path or os.environ.get("R2_URDF_PATH")
+        if path:
+            load_r2_kinematics_from_urdf_file(path)
+            _KINEMATICS_LOADED = True
+            return
+        urdf_xml = fetch_r2_robot_description(timeout=timeout)
+        load_r2_kinematics_from_urdf(urdf_xml)
+        _KINEMATICS_LOADED = True
 
 
 def _get_shared_rframe_app(rframe_mod: Any) -> Any:
@@ -1389,6 +1524,159 @@ class R2Camera(MethodCamera):
         return None
 
 
+@contextlib.contextmanager
+def deferred_interrupts() -> Any:
+    """Hold ``SIGINT`` (Ctrl-C) until a hardware teardown block completes.
+
+    ROS 2 / RFrame can deliver a single Ctrl-C twice; deferring ``SIGINT``
+    during cleanup ensures shared-memory channels and controller holds finish
+    cleanly. Safe to enter from worker threads (where ``signal.signal`` is a no-op).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def unlock_r2_robot(
+    timeout: float = 15.0,
+    *,
+    poll_interval: float = 0.5,
+    target_mode: Optional[int] = None,
+    allow_estop_clear: bool = True,
+) -> bool:
+    """Release a faulted R2 before connecting: power drives, clear faults, enable axes.
+
+    A faulted or powered-down R2 (``state == 4`` or ``error_code == 501``)
+    publishes no ``/robotic/joint_states``, so calling this via direct ``rclpy``
+    services before opening an RFrame session brings the 21 body EtherCAT drives
+    back online without blocking on joint-state discovery.
+    """
+    import rclpy
+    from r2_motion_msgs.srv import GetSystemState, SetAxisEnable
+    from rdiagnostic_msgs.srv import ClearFaults
+    from system_msgs.srv import PowerCtrl
+
+    if not rclpy.ok():
+        rclpy.init()
+    node = rclpy.create_node(f"rlinf_r2_unlock_{os.getpid()}")
+    clients: dict[str, Any] = {}
+
+    def call(srv_cls: Any, name: str, fill: Any = None, wait: float = 5.0) -> Any:
+        client = clients.get(name)
+        if client is None:
+            client = node.create_client(srv_cls, name)
+            clients[name] = client
+        if not client.wait_for_service(timeout_sec=wait):
+            raise RuntimeError(f"R2 service {name} not available within {wait} s")
+        request = getattr(srv_cls, "Request", srv_cls)()
+        if fill is not None:
+            fill(request)
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=wait)
+        if not future.done():
+            raise RuntimeError(f"R2 service {name} did not answer within {wait} s")
+        return future.result()
+
+    def system_state() -> Any:
+        return call(GetSystemState, "/robotic/get_system_state_cmd", wait=3.0)
+
+    try:
+        state = system_state()
+        err_code = int(getattr(getattr(state, "error_code", None), "error_code", 0) or 0)
+        err_msg = str(getattr(getattr(state, "error_code", None), "message", ""))
+        print(
+            f"  unlock: state={state.state} ({state.message}), "
+            f"error={err_code} ({err_msg})",
+            flush=True,
+        )
+        if not allow_estop_clear and err_code == 401:
+            print(
+                "  unlock: emergency stop active (error=401); "
+                "release physical e-stop before unlocking.",
+                flush=True,
+            )
+            return False
+
+        resp = call(
+            PowerCtrl,
+            "/power_ctrl",
+            lambda r: setattr(r, "cmd", int(getattr(r, "CMD_ENABLE_DRV_PWR", 4))),
+            wait=5.0,
+        )
+        print(
+            f"  unlock: drive power -> success={resp.success} ({resp.message})",
+            flush=True,
+        )
+        resp = call(ClearFaults, "/clear_faults", wait=10.0)
+        print(
+            f"  unlock: clear faults -> success={resp.success} ({resp.message})",
+            flush=True,
+        )
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            state = system_state()
+            if int(getattr(state, "state", 4)) != 4:
+                break
+            if time.monotonic() >= deadline:
+                break
+            if poll_interval > 0.0:
+                time.sleep(poll_interval)
+        err_code = int(getattr(getattr(state, "error_code", None), "error_code", 0) or 0)
+        err_msg = str(getattr(getattr(state, "error_code", None), "message", ""))
+        print(
+            f"  unlock: state={state.state} ({state.message}), "
+            f"error={err_code} ({err_msg})",
+            flush=True,
+        )
+        if int(getattr(state, "state", 4)) == 4:
+            print(
+                "  unlock: still FAULT; check the e-stop, charger and drive power.",
+                flush=True,
+            )
+            return False
+
+        def fill_enable(req: Any) -> None:
+            req.slave_addrs = list(R2_BODY_SLAVE_ADDRS)
+            req.enable = True
+
+        resp = call(
+            SetAxisEnable, "/robotic/set_axis_enable_cmd", fill_enable, wait=25.0
+        )
+        enable_ok = bool(getattr(resp, "success", True))
+        print(f"  unlock: enable body axes -> success={enable_ok}", flush=True)
+        if not enable_ok:
+            return False
+
+        if target_mode is not None:
+            from r2_motion_msgs.srv import SwitchMode
+
+            if int(target_mode) == R2_MODE_SERVOJ:
+                call(
+                    SwitchMode,
+                    "/robotic/switch_mode_cmd",
+                    lambda r: setattr(r, "mode", R2_MODE_AUTO),
+                    wait=3.0,
+                )
+                if poll_interval > 0.0:
+                    time.sleep(min(0.15, poll_interval))
+            call(
+                SwitchMode,
+                "/robotic/switch_mode_cmd",
+                lambda r: setattr(r, "mode", int(target_mode)),
+                wait=3.0,
+            )
+        return True
+    finally:
+        with contextlib.suppress(Exception):
+            node.destroy_node()
+
+
 class R2Connection(Connection):
     """Shared RFrame session managing R2 arms, end effectors, chassis, and cameras.
 
@@ -1416,6 +1704,8 @@ class R2Connection(Connection):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[MotionProfile | Mapping[str, Any]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
+        unlock_on_connect: bool = False,
+        joint_state_timeout: float = 5.0,
         node_name: str = "rlinf_r2_controller",
     ) -> None:
         if body_dof in (None, "auto"):
@@ -1466,6 +1756,8 @@ class R2Connection(Connection):
         self.use_compressed_camera = use_compressed_camera
         self.controller_mode = controller_mode
         self.gripper_min_closure = closure
+        self.unlock_on_connect = bool(unlock_on_connect)
+        self.joint_state_timeout = float(joint_state_timeout)
         self.node_name = node_name
         self._logger = get_logger()
         self.configure_fault_recovery(
@@ -1494,6 +1786,7 @@ class R2Connection(Connection):
         }
 
         self._session: Any = None
+        self._closing_session: bool = False
         self._rframe: Any = None
         self._rclpy: Any = None
         self._rclpy_node: Any = None
@@ -1762,6 +2055,8 @@ class R2Connection(Connection):
         from std_srvs.srv import Trigger
 
         self._rframe = rframe
+        self._closing_session = False
+        _preload_r2_kinematics()
         self._session = _get_shared_rframe_app(rframe)
         self._subscribe(
             "/robotic/joint_states",
@@ -1868,17 +2163,39 @@ class R2Connection(Connection):
                 pass
 
         response = self._call_service(
-            "/robotic/get_system_state_cmd", lambda _req: None, timeout=2.0
+            "/robotic/get_system_state_cmd", lambda _req: None, timeout=3.0
         )
         if response is not None:
             with self._lock:
                 self._system_state_code = int(getattr(response, "state", 2))
                 if hasattr(response, "run_mode"):
                     self._active_mode = int(response.run_mode)
-        if not self._state_ready.wait(timeout=5.0):
+        if self.unlock_on_connect:
+            if not self._unlock_session(allow_estop_clear=True):
+                raise RuntimeError(
+                    "R2 remained in FAULT after unlock_on_connect; check the "
+                    "e-stop, charger, and drive power."
+                )
+        if not self._state_ready.wait(timeout=self.joint_state_timeout):
+            can_auto_unlock = (
+                not self.unlock_on_connect
+                and self.enable_fault_recovery
+                and self._system_main_state != R2_SYSTEM_STATE_EMERGENCY_STOP
+                and self._last_error_code not in R2_UNRECOVERABLE_ERROR_CODES
+            )
+            if can_auto_unlock:
+                self._logger.warning(
+                    "R2 published no /robotic/joint_states within "
+                    f"{self.joint_state_timeout:.1f} s; attempting pre-connect "
+                    "drive power + fault clear + axis enable recovery..."
+                )
+                if self._unlock_session(allow_estop_clear=False):
+                    self._state_ready.wait(timeout=self.joint_state_timeout)
+        if not self._state_ready.is_set():
             raise RuntimeError(
-                "R2 published no /robotic/joint_states within 5 s, so there is "
-                "no measured pose to start from."
+                f"R2 published no /robotic/joint_states within "
+                f"{self.joint_state_timeout:.1f} s, so there is no measured "
+                "pose to start from (try --unlock or check drive power / e-stop)."
             )
         for cam_name in self.camera_names:
             self._camera_events[cam_name].wait(timeout=2.0)
@@ -1904,7 +2221,11 @@ class R2Connection(Connection):
         return self._session
 
     def _release(self, device: Any) -> None:
-        """Stop streaming, close every channel, and forget the commanded state."""
+        """Stop streaming, drop raw SHM message refs before unmapping channels, and reset state."""
+        import gc
+
+        with self._lock:
+            self._closing_session = True
         self._stream.close()
         if "/chassis/cmd_vel" in self._writers:
             try:
@@ -1920,10 +2241,21 @@ class R2Connection(Connection):
                     )
                 except Exception:
                     pass
-        for channel in self._readers:
-            channel.close()
-        for channel, _ in self._writers.values():
-            channel.close()
+        # Drop any pybind11 message handles backed by RFrame shared-memory slots
+        # BEFORE closing HybridChannel readers so SHM segments are still mapped
+        # when message destructors release their slot refcounts.
+        with self._lock:
+            self._camera_frames.clear()
+            self._camera_depths.clear()
+            self._camera_raw_frames.clear()
+            self._camera_raw_depths.clear()
+        gc.collect()
+        for channel, _ in list(self._writers.values()):
+            with contextlib.suppress(Exception):
+                channel.close()
+        for channel in reversed(self._readers):
+            with contextlib.suppress(Exception):
+                channel.close()
         if self._rclpy_node is not None:
             try:
                 self._rclpy_node.destroy_node()
@@ -1933,10 +2265,6 @@ class R2Connection(Connection):
         self._readers.clear()
         self._writers.clear()
         self._services.clear()
-        self._camera_frames.clear()
-        self._camera_depths.clear()
-        self._camera_raw_frames.clear()
-        self._camera_raw_depths.clear()
         self._targets.clear()
         self._gripper_targets.clear()
         self._hand_targets.clear()
@@ -1995,8 +2323,11 @@ class R2Connection(Connection):
             state.neck_positions = _joint_values(pos, R2_NECK_JOINTS)
             state.neck_velocities = _joint_values(vel, R2_NECK_JOINTS)
             # The controller reports closure; RLinf's grippers report opening.
-            for side, joint in zip(("left", "right"), R2_GRIPPER_JOINTS, strict=True):
-                if joint in pos:
+            for side, names in zip(
+                ("left", "right"), R2_GRIPPER_JOINT_NAMES, strict=True
+            ):
+                joint = next((name for name in names if name in pos), None)
+                if joint is not None:
                     opening = np.clip(1.0 - pos[joint], 0.0, 1.0)
                     setattr(
                         state,
@@ -2028,6 +2359,8 @@ class R2Connection(Connection):
     ) -> Any:
         def _callback(msg: Any) -> None:
             with self._lock:
+                if self._closing_session:
+                    return
                 if depth:
                     self._camera_raw_depths[camera_name] = (msg, resolution)
                     self._camera_depths.pop(camera_name, None)
@@ -2343,6 +2676,12 @@ class R2Connection(Connection):
 
     def _ensure_servo_mode(self) -> None:
         """Put the controller in ServoJ mode before streaming starts."""
+        response = self._call_service(
+            "/robotic/get_system_state_cmd", lambda _req: None, timeout=0.5
+        )
+        if response is not None and hasattr(response, "run_mode"):
+            with self._lock:
+                self._active_mode = int(response.run_mode)
         if self._active_mode != R2_MODE_SERVOJ:
             self.switch_controller(R2_MODE_SERVOJ)
 
@@ -2454,7 +2793,92 @@ class R2Connection(Connection):
         self.switch_controller(R2_MODE_SERVOJ)
         return "switch_controller(SERVOJ)"
 
-    def clear_errors(self) -> bool:
+    def _unlock_session(
+        self,
+        *,
+        fault_clear_timeout: float = 15.0,
+        poll_interval: float = 0.5,
+        allow_estop_clear: bool = True,
+    ) -> bool:
+        """Enable drive power, clear faults, wait for ``state != 4``, and enable all 21 body axes."""
+        with self._lock:
+            estop_latched = (
+                self._system_main_state == R2_SYSTEM_STATE_EMERGENCY_STOP
+                or self._last_error_code == 401
+            )
+        if not allow_estop_clear and estop_latched:
+            return False
+
+        if "/power_ctrl" in self._services:
+            self._call_service(
+                "/power_ctrl",
+                lambda req: setattr(
+                    req, "cmd", int(getattr(req, "CMD_ENABLE_DRV_PWR", 4))
+                ),
+                timeout=5.0,
+            )
+        if "/clear_faults" in self._services:
+            self._call_service("/clear_faults", lambda _req: None, timeout=10.0)
+
+        state_resp = None
+        if "/robotic/get_system_state_cmd" in self._services:
+            deadline = time.monotonic() + max(0.0, float(fault_clear_timeout))
+            while True:
+                state_resp = self._call_service(
+                    "/robotic/get_system_state_cmd", lambda _req: None, timeout=3.0
+                )
+                if state_resp is None or int(getattr(state_resp, "state", 2)) != 4:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                if poll_interval > 0.0:
+                    time.sleep(poll_interval)
+            if state_resp is not None and int(getattr(state_resp, "state", 2)) == 4:
+                with self._lock:
+                    self._system_state_code = 4
+                    self._cached_health = None
+                self._logger.error(
+                    "R2 remained in FAULT (state=4) after /clear_faults; "
+                    "check the e-stop, charger, and drive power."
+                )
+                return False
+
+        if "/robotic/set_axis_enable_cmd" in self._services:
+
+            def _fill_enable(req: Any) -> None:
+                req.slave_addrs = list(R2_BODY_SLAVE_ADDRS)
+                req.enable = True
+
+            enable_resp = self._call_service(
+                "/robotic/set_axis_enable_cmd", _fill_enable, timeout=25.0
+            )
+            if enable_resp is not None and not bool(
+                getattr(enable_resp, "success", True)
+            ):
+                self._logger.error(
+                    "R2 /robotic/set_axis_enable_cmd returned success=False."
+                )
+                return False
+
+        with self._lock:
+            self._last_error_code = 0
+            self._last_error_msg = ""
+            self._health_fault = ""
+            self._system_state_code = (
+                int(getattr(state_resp, "state", 2))
+                if state_resp is not None
+                else 2
+            )
+            self._state.is_healthy = True
+            self._cached_health = None
+        return True
+
+    def clear_errors(
+        self,
+        *,
+        fault_clear_timeout: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> bool:
         """Clear controller faults, re-enable the body axes, and restore the controller mode.
 
         This is also how a person resumes after an emergency stop they have
@@ -2464,40 +2888,22 @@ class R2Connection(Connection):
         self._sync_cmd_to_actual()
         self._chassis_cmd_started = False
         self._switch_mode(R2_MODE_AUTO)
-        if "/power_ctrl" in self._services:
-            self._call_service(
-                "/power_ctrl",
-                lambda req: setattr(
-                    req, "cmd", int(getattr(req, "CMD_ENABLE_DRV_PWR", 4))
-                ),
-                timeout=2.0,
-            )
-        if "/clear_faults" in self._services:
-            self._call_service("/clear_faults", lambda _req: None, timeout=1.5)
-        if "/robotic/set_axis_enable_cmd" in self._services:
-
-            def _fill_enable(req: Any) -> None:
-                req.slave_addrs = list(R2_BODY_SLAVE_ADDRS)
-                req.enable = True
-
-            self._call_service(
-                "/robotic/set_axis_enable_cmd", _fill_enable, timeout=10.0
-            )
+        if not self._unlock_session(
+            fault_clear_timeout=fault_clear_timeout,
+            poll_interval=poll_interval,
+            allow_estop_clear=True,
+        ):
+            return False
         self._configure_grippers()
         self._reset_head_led()
-        response = self._call_service(
-            "/robotic/release_stop", lambda _req: None, timeout=1.5
-        )
-        with self._lock:
-            self._last_error_code = 0
-            self._last_error_msg = ""
-            self._health_fault = ""
-            self._system_state_code = 2
-            self._state.is_healthy = True
-            self._cached_health = None
+        response = None
+        if "/robotic/release_stop" in self._services:
+            response = self._call_service(
+                "/robotic/release_stop", lambda _req: None, timeout=2.5
+            )
         self.switch_controller(target_mode)
         self._sync_cmd_to_actual()
-        return bool(getattr(response, "success", True))
+        return bool(getattr(response, "success", True)) if response is not None else True
 
     def _reset_head_led(self) -> None:
         """Return the head LED to steady white, its no-fault indication."""
@@ -2547,7 +2953,7 @@ class R2Connection(Connection):
         client, srv_cls = self._services[service_name]
         request = getattr(srv_cls, "Request", srv_cls)()
         configure_request(request)
-        if not client.wait_for_service(timeout_sec=min(timeout, 2.0)):
+        if not client.wait_for_service(timeout_sec=min(timeout, 3.0)):
             return None
         future = client.call_async(request)
         self._rclpy.spin_until_future_complete(
@@ -2806,6 +3212,53 @@ class R2Connection(Connection):
             return False
         if gripper_changed and self.motion_profile.effector_settle_s > 0.0:
             time.sleep(self.motion_profile.effector_settle_s)
+        # For point-to-point moves (duration >= 0.35 s), verify the physical
+        # joints actually converged rather than trusting only the software
+        # setpoint generator (e.g., if the controller dropped out of SERVOJ or
+        # halted on a self-collision proximity guard).
+        with self._lock:
+            have_measured = bool(self._joint_map_positions)
+        if have_measured and targets and float(duration) >= 0.35:
+            state_field = {
+                "left_arm": "left_joint_positions",
+                "right_arm": "right_joint_positions",
+                "waist": "waist_positions",
+                "neck": "neck_positions",
+            }
+            settle_deadline = time.monotonic() + 1.5
+            worst_group = ""
+            worst_err = 0.0
+            while True:
+                snap = self.get_state()
+                worst_group = ""
+                worst_err = 0.0
+                for group in targets:
+                    field = state_field.get(group)
+                    if field is None:
+                        continue
+                    measured = np.asarray(getattr(snap, field), dtype=np.float64).reshape(-1)
+                    goal = np.asarray(self._targets[group], dtype=np.float64).reshape(-1)
+                    n = min(measured.size, goal.size)
+                    if group == "neck" and self.body_dof == 20 and n >= 2:
+                        err = float(abs(measured[1] - goal[1]))
+                    else:
+                        err = float(np.max(np.abs(measured[:n] - goal[:n]))) if n > 0 else 0.0
+                    if err > worst_err:
+                        worst_err = err
+                        worst_group = group
+                if worst_err <= 0.06 or time.monotonic() >= settle_deadline:
+                    break
+                time.sleep(0.05)
+            if worst_err > 0.08:
+                diag = self.diagnose()
+                self._logger.error(
+                    f"R2 move did not physically converge: {worst_group} max joint error "
+                    f"{worst_err:.3f} rad ({math.degrees(worst_err):.1f} deg); "
+                    f"run_mode={diag.details.get('controller_mode')}, "
+                    f"health={diag.level.name} {diag.error_message}"
+                )
+                self._sync_cmd_to_actual()
+                return False
         return not self._has_active_fault(check_mode=True)
 
     # Cartesian commands

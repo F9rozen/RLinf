@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,14 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .base import BaseGripper
-from .franka import FrankaGripper
-from .franky import FrankyGripper
-from .robotiq import RobotiqGripper
+"""Gripper base interface."""
 
-__all__ = [
-    "BaseGripper",
-    "FrankaGripper",
-    "FrankyGripper",
-    "RobotiqGripper",
-]
+from .base import BaseGripper
+
+__all__ = ["BaseGripper"]

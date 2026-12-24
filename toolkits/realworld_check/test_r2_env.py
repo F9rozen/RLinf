@@ -25,6 +25,9 @@ Examples::
 
     # Interactive CLI on a real or mock R2 robot
     python -m toolkits.realworld_check.test_r2_env --mock --interactive
+
+    # Release a faulted robot (drive power, clear faults, enable axes), then connect
+    python -m toolkits.realworld_check.test_r2_env --unlock --no-move
 """
 
 from __future__ import annotations
@@ -33,10 +36,90 @@ import argparse
 import contextlib
 import os
 import signal
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+_DEFAULT_VENV_PYTHON = "/home/robot/RLinf-r2-old/.venv/bin/python"
+
+
+def _r2_ros2_typesupport_ready() -> bool:
+    """Return True iff Python deps, rframe, and r2_motion_msgs C typesupport load cleanly."""
+    try:
+        import gymnasium  # noqa: F401
+        import rframe  # noqa: F401
+        from r2_motion_msgs.msg import TCP
+
+        TCP.__import_type_support__()
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_r2_ros2_runtime(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    entry_script: Optional[str] = None,
+) -> None:
+    """Auto-source ROS 2 Humble + /opt/robby/r-types and re-exec once when LD_LIBRARY_PATH lacks typesupport."""
+    if os.environ.get("_RLINF_R2_BOOTSTRAPPED") == "1":
+        return
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    offline_only = any(
+        flag in ("-h", "--help", "--mock", "--dry-run") for flag in args_list
+    )
+    if offline_only:
+        try:
+            import gymnasium  # noqa: F401
+            import numpy  # noqa: F401
+
+            return
+        except ImportError:
+            pass
+    elif _r2_ros2_typesupport_ready():
+        return
+
+    if not (
+        os.path.isfile("/opt/robby/r-types/setup.bash")
+        or os.path.isfile("/opt/ros/humble/setup.bash")
+    ):
+        return
+
+    py_bin = sys.executable
+    try:
+        import gymnasium  # noqa: F401
+    except ImportError:
+        if os.path.isfile(_DEFAULT_VENV_PYTHON):
+            py_bin = _DEFAULT_VENV_PYTHON
+
+    target_script = entry_script or str(Path(__file__).resolve())
+    bootstrap = (
+        "set +u\n"
+        "[ -f /opt/ros/humble/setup.bash ] && source /opt/ros/humble/setup.bash\n"
+        "[ -f /opt/use_py310_for_humble.sh ] && source /opt/use_py310_for_humble.sh\n"
+        "for f in /opt/robby/r-types-vendors/setup.bash /opt/robby/r-types/setup.bash; do\n"
+        '    [ -f "$f" ] && source "$f"\n'
+        "done\n"
+        "unset PYTHONNOUSERSITE RMW_IMPLEMENTATION ROS_DOMAIN_ID\n"
+        'export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-/opt/robbyant/dynamic_participant.xml}"\n'
+        f'export PYTHONPATH="{_REPO_ROOT}${{PYTHONPATH:+:${{PYTHONPATH}}}}"\n'
+        "export _RLINF_R2_BOOTSTRAPPED=1\n"
+        'exec "$1" "$2" "${@:3}"\n'
+    )
+    os.execvp(
+        "bash",
+        ["bash", "-c", bootstrap, "r2_ros2_bootstrap", py_bin, target_script, *args_list],
+    )
+
+
+if __name__ == "__main__":
+    _ensure_r2_ros2_runtime()
 
 import numpy as np
 
@@ -55,6 +138,8 @@ from rlinf.robotics.parts.arms.r2 import (
     R2_WAIST_LIMITS_LOW,
     compute_r2_arm_cartesian_step,
     compute_r2_arm_fk_and_jacobian,
+    deferred_interrupts,
+    unlock_r2_robot,
 )
 
 HELP = """
@@ -104,14 +189,7 @@ HELP = """
 """
 
 
-@contextlib.contextmanager
-def _deferred_interrupts() -> Any:
-    """Hold Ctrl-C until teardown completes."""
-    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, previous)
+_deferred_interrupts = deferred_interrupts
 
 
 def _describe_obs(obs: dict[str, Any]) -> str:
@@ -297,13 +375,23 @@ def _step_arm_smooth(
             if (gripper_changed and env._ee_dim == 1 and "right" in active_arms)
             else None
         )
-        host.move_body_smooth(
-            left_arm=l_target,
-            right_arm=r_target,
-            left_gripper=l_grip,
-            right_gripper=r_grip,
-            max_velocity=0.15,
-        )
+        try:
+            ok = host.move_body_smooth(
+                left_arm=l_target,
+                right_arm=r_target,
+                left_gripper=l_grip,
+                right_gripper=r_grip,
+                max_velocity=0.15,
+            )
+        except RuntimeError as exc:
+            print(f"  [WARN] Hardware fault during arm move ({exc}); recovering and holding.")
+            with contextlib.suppress(Exception):
+                host.recover(trigger="interactive_move_fault")
+            return env._get_observation()
+        if not ok:
+            print("  [WARN] Arm move did not complete; recovering and holding at measured pose.")
+            with contextlib.suppress(Exception):
+                host.recover(trigger="interactive_move_incomplete")
         return env._get_observation()
 
     step_cap = (
@@ -466,8 +554,6 @@ def _run_pico_teleop(
         "zmq_addr": addr,
         "control_trigger": "grip",
         "control_threshold": 0.85,
-        "control_release_margin": 0.10,
-        "pause_on_controller_loss": True,
         "gripper_trigger": "trigger",
         "gripper_while_idle": True,
         "gripper_close_threshold": 0.5,
@@ -975,7 +1061,16 @@ def _run_interactive(
             _print_status(env, obs, host)
 
 
+def _unlock_robot(timeout: float = 15.0) -> bool:
+    """Release a faulted R2: enable drive power, clear faults, enable body axes.
+
+    Delegates to :func:`rlinf.robotics.parts.arms.r2.unlock_r2_robot`.
+    """
+    return unlock_r2_robot(timeout=timeout)
+
+
 def main() -> None:
+    _ensure_r2_ros2_runtime()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mock",
@@ -1099,25 +1194,48 @@ def main() -> None:
         default=None,
         help="ZeroMQ endpoint for PICO VR stream (default: R2_PICO_ZMQ_ADDR or ipc:///tmp/vr_data.ipc)",
     )
+    parser.add_argument(
+        "--unlock",
+        action="store_true",
+        help=(
+            "before connecting, release a faulted robot: enable drive power, "
+            "clear faults, and enable the body axes (the axes may release their brakes)"
+        ),
+    )
     args = parser.parse_args()
     if not np.isfinite(args.fps) or args.fps <= 0:
         parser.error("--fps must be finite and positive")
     if not np.isfinite(args.reset_speed) or args.reset_speed <= 0:
         parser.error("--reset-speed must be finite and positive")
 
+    use_dummy = False
     if args.mock:
         import sys
 
-        sys.path.insert(0, str(Path(__file__).parents[2] / "tests"))
-        from robot_mocks import mocked_sdks
+        tests_dir = Path(__file__).resolve().parents[2] / "tests"
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        try:
+            from robot_mocks import mocked_sdks
 
-        context: Any = mocked_sdks()
+            context: Any = mocked_sdks()
+        except ImportError:
+            use_dummy = True
+            context = contextlib.nullcontext()
     else:
         context = contextlib.nullcontext()
 
     with context:
         from rlinf.envs.real.r2 import R2ReachEnv
         from rlinf.robotics import R2Config, RobotInfo
+
+        if args.unlock:
+            if args.mock:
+                parser.error(
+                    "--unlock needs a real robot and cannot be used with --mock"
+                )
+            if not _unlock_robot():
+                raise SystemExit("R2 is still faulted after unlock; not connecting.")
 
         enable_base = bool(args.enable_base)
         if args.no_cameras or (
@@ -1149,6 +1267,7 @@ def main() -> None:
 
         env = R2ReachEnv(
             {
+                "is_dummy": use_dummy,
                 "enable_camera_player": args.enable_camera_player,
                 "step_frequency": args.fps,
                 "reset_joint_speed": float(np.deg2rad(args.reset_speed)),

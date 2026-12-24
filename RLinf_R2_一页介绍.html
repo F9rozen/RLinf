@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>RLinf 集成 Robbyant R2 · 一页介绍</title>
+  <style>
+    :root {
+      --ink: #142033;
+      --muted: #4b5b73;
+      --line: #d7e0ec;
+      --paper: #f4f7fb;
+      --card: #ffffff;
+      --navy: #123056;
+      --teal: #0f6e6b;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: #e7edf5;
+      color: var(--ink);
+      font-family: "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .sheet {
+      width: 1120px;
+      margin: 18px auto;
+      background: var(--paper);
+      border: 1px solid #c9d5e4;
+      box-shadow: 0 10px 30px rgba(18, 48, 86, 0.08);
+      padding: 18px 20px 16px;
+    }
+    header {
+      border-bottom: 2px solid var(--navy);
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: 0.02em;
+      color: var(--navy);
+      font-weight: 700;
+    }
+    .sub {
+      margin: 3px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .flow {
+      display: grid;
+      grid-template-columns: 1.15fr 0.35fr 1.15fr 0.35fr 1.2fr;
+      gap: 6px;
+      align-items: stretch;
+      margin-bottom: 10px;
+    }
+    .flow .step, .flow .arrow {
+      background: var(--navy);
+      color: #f4f7fb;
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-size: 11.5px;
+    }
+    .flow .arrow {
+      background: transparent;
+      color: var(--navy);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      padding: 0;
+    }
+    .flow b { display: block; font-size: 12px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 340px;
+      gap: 8px;
+    }
+    article {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 8px 10px 7px;
+    }
+    h2 {
+      margin: 0 0 4px;
+      font-size: 13.5px;
+      color: var(--navy);
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+    h2 .no {
+      font-size: 11px;
+      color: #fff;
+      background: var(--teal);
+      border-radius: 3px;
+      padding: 0 5px;
+      line-height: 16px;
+    }
+    p { margin: 0 0 4px; }
+    ul { margin: 2px 0 0; padding-left: 1.05em; }
+    li { margin: 0 0 2px; }
+    code {
+      font-family: "Noto Sans Mono CJK SC", ui-monospace, monospace;
+      font-size: 11px;
+      background: #eef3f8;
+      padding: 0 3px;
+      border-radius: 2px;
+    }
+    .side {
+      grid-row: 1 / span 2;
+      grid-column: 3;
+    }
+    .figure {
+      background: #0d1b2e;
+      color: #d7e4f5;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid #0d1b2e;
+      margin: 0;
+    }
+    .figure img {
+      width: 100%;
+      height: auto;
+      display: block;
+      background: #000;
+    }
+    .cap {
+      padding: 7px 8px 8px;
+      font-size: 11px;
+      line-height: 1.4;
+    }
+    .cap strong { color: #fff; font-weight: 700; }
+    .metrics {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 3px 8px;
+      margin-top: 4px;
+    }
+    .metrics span { color: #9fb4ce; }
+    @page { size: A4 landscape; margin: 8mm; }
+    @media print {
+      body { background: #fff; font-size: 10.5px; line-height: 1.4; }
+      .sheet {
+        width: auto;
+        margin: 0;
+        border: 0;
+        box-shadow: none;
+        padding: 0;
+        background: #fff;
+      }
+      h1 { font-size: 18px; }
+      .sub { font-size: 10.5px; }
+      h2 { font-size: 12px; }
+      .flow { margin-bottom: 6px; }
+      .flow .step { font-size: 10px; padding: 4px 6px; }
+      .grid { grid-template-columns: 1fr 1fr 78mm; gap: 6px; }
+      article { padding: 6px 8px 5px; }
+      .side { grid-row: 1 / span 2; grid-column: 3; }
+      .cap { font-size: 9.5px; }
+    }
+    @media screen and (max-width: 1160px) {
+      .sheet { width: auto; margin: 0; }
+      .grid { grid-template-columns: 1fr; }
+      .side { grid-row: auto; grid-column: auto; }
+      header, .flow { display: block; }
+      .flow .arrow { display: none; }
+      .flow .step { margin-bottom: 4px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="sheet">
+    <header>
+      <h1>RLinf 集成 Robbyant R2</h1>
+      <p class="sub">Pico 遥操采集、监督微调后的真机部署，以及三路 RGB-D 闭环魔方还原，共用同一套 RFrame 伺服接口。</p>
+    </header>
+
+    <div class="flow">
+      <div class="step"><b>1 · 本体</b>R2Robot / R2Env · ServoJ 21 轴</div>
+      <div class="arrow">→</div>
+      <div class="step"><b>2 · 示教</b>Pico ZeroMQ · 6DoF IK · LeRobot</div>
+      <div class="arrow">→</div>
+      <div class="step"><b>3 · 部署 / 魔方</b>LingBot-VLA 2.0 关节块，或 FoundationPose + 96 状态编译</div>
+    </div>
+
+    <div class="grid">
+      <article>
+        <h2><span class="no">01</span>机器人怎么接进 RLinf</h2>
+        <p><code>R2Robot</code> 把左/右 7 轴臂、平行夹爪、头顶与双腕 Orbbec、全向底盘合成一台机器人，底下是一条 <code>R2Connection</code>：高频走 RFrame 共享内存，低频走 ROS 2 服务。</p>
+        <ul>
+          <li>订阅关节状态（腰 5 + 双臂 14 + 颈 2 + 双爪闭合度）、三路彩色与深度，以及标定后的机器人描述。</li>
+          <li>发布 21 维关节加左右闭合度。RLinf 内部用开合度，底层闭合度 = 1 − 开合度。</li>
+          <li><code>R2Env</code> 的动作是绝对关节角。双臂 + 双爪 + 底盘速度共 19 维；观测是关节、TCP 和相机帧。遥操设备为 Pico。</li>
+          <li>连接前可先上电、清错并使能 21 轴，再进入标定、遥操或还原。</li>
+        </ul>
+      </article>
+
+      <article>
+        <h2><span class="no">02</span>Pico 遥操接入</h2>
+        <p>头显侧先发布手柄数据，本机经 ZeroMQ 接收 JSON。左右控制器各驱动一条臂。</p>
+        <ul>
+          <li>侧握键压过 0.85 才跟随。位姿换到基坐标后做 6 自由度 IK，得到 7 轴目标，再交给环境步进。真机回路抬到至少 50 Hz，单拍关节步长约 0.045–0.05 rad。</li>
+          <li>食指扳机，或左手 X/Y、右手 A/B，控制夹爪。左摇杆平移底盘，右摇杆转向。菜单键重标头显朝向。</li>
+          <li>丢追踪或可恢复故障时停在实测关节，松开侧握再握即可继续。成功回合写成 LeRobot 数据集（约 30 Hz），供后续监督微调。</li>
+        </ul>
+      </article>
+
+      <aside class="side">
+      <figure class="figure">
+        <img src="log/vision_static_20261217_175948/vision_sample_02.png" alt="静态视觉第 2 帧：右腕相机跟踪魔方，绿框为 FoundationPose 位姿"/>
+        <figcaption class="cap">
+          <strong>静态视觉 · 第 2 帧</strong><br/>
+          右腕跟踪，头与左腕为 standby。全身未动。
+          <div class="metrics">
+            <div><span>融合位置</span><br/>0.420, −0.006, 1.145 m</div>
+            <div><span>姿态 RPY</span><br/>−0.6°, −1.8°, +0.1°</div>
+            <div><span>深度残差</span><br/>2.9 mm</div>
+            <div><span>本帧耗时</span><br/>1.08 s</div>
+          </div>
+        </figcaption>
+      </figure>
+      </aside>
+
+      <article>
+        <h2><span class="no">03</span>SFT 与真机部署</h2>
+        <p>示教进入 RLinf 的监督微调流程，在演示上训练 VLA。R2 部署权重是 LingBot-VLA 2.0：一次预测 50 步绝对关节块，动作维 19（双臂 14 + 双爪 2，底盘 3 维补零）。</p>
+        <ul>
+          <li>评测时 rollout 与环境都放在 R2 节点上，环境仍是关节到达任务，任务描述可换成具体操作句。</li>
+          <li>安全夹紧写在环境侧：每步相对实测关节不超过 0.02 rad，相对回合起始姿态不超过 0.15 rad，底盘速度保持 0。控制频率约 10 Hz。</li>
+          <li>策略只通过环境步进下发关节目标，驱动、清错和相机仍由同一条机器人连接负责。</li>
+        </ul>
+      </article>
+
+      <article>
+        <h2><span class="no">04</span>魔方还原与 LingBot-Depth</h2>
+        <p>57 mm 魔方、层厚 19 mm，没有外部动捕。出厂内参缩放到 640×480，全身编码器正运动学渲染机器人深度，膨胀轮廓并留 16 mm 裕度去掉自身，再在手中 85 mm 球内取最近连通域。</p>
+        <ul>
+          <li>FoundationPose 对中性灰 57 mm 网格做配准与跟踪，24 阶对称消歧后多相机融合。拧层前自由手按实测位姿卡位，拧完把魔方拉回 (0.420, 0, 1.150) m。</li>
+          <li>公式经 96 状态最少换手动态规划编译成宽肘翻转、换手、顶层拧和侧层拧。规划用群逆元，或云端多模态模型分步求解。</li>
+          <li>桌面拾取分四段：头相机粗扫、右腕近距核对、边抬边摆正、空中交给左手。</li>
+          <li>LingBot-Depth 在分割前按彩色图、原始深度和内参重估度量深度，默认只处理头顶相机（约 0.5–0.8 m）。腕部近距会把魔方深度推远，手中掩码会塌掉，所以腕部保留原始深度。</li>
+        </ul>
+      </article>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,865 @@
+{
+  "timestamp": "2026-12-15 11:13:26 UTC",
+  "endpoint_url": "offline://inverse_oracle",
+  "llm_model": "inverse_oracle",
+  "scramble": [
+    "R",
+    "U",
+    "R'",
+    "U'"
+  ],
+  "solution": [
+    "U",
+    "R",
+    "U'",
+    "R'"
+  ],
+  "pickup_info": {
+    "holder": "left",
+    "grip_opening": 0.0042,
+    "pose_source": "foundationpose",
+    "in_hand_pose": {
+      "pos_m": [
+        0.41954,
+        -0.00232,
+        1.1556
+      ],
+      "rpy_deg": [
+        -13.38,
+        -2.52,
+        -1.39
+      ]
+    },
+    "shift_from_nominal_mm": 6.08,
+    "wall_duration_s": 22.892,
+    "hud_image": "/tmp/r2_cube_runs/solve_20261215_191027/00_handoff_in_hand_hud.png"
+  },
+  "ops": [
+    {
+      "kind": "twist_top",
+      "axis": "z",
+      "quarter_turns": -1,
+      "source_move": "U"
+    },
+    {
+      "kind": "twist_side",
+      "axis": "y",
+      "quarter_turns": -1,
+      "source_move": "R"
+    },
+    {
+      "kind": "twist_top",
+      "axis": "z",
+      "quarter_turns": 1,
+      "source_move": "U'"
+    },
+    {
+      "kind": "twist_side",
+      "axis": "y",
+      "quarter_turns": 1,
+      "source_move": "R'"
+    }
+  ],
+  "execution": [
+    {
+      "op_index": 1,
+      "kind": "twist_top",
+      "source_move": "U",
+      "axis": "z",
+      "quarter_turns": -1,
+      "start_utc": "11:11:05.602",
+      "end_utc": "11:11:33.979",
+      "wall_duration_s": 28.377,
+      "wall_gap_since_prev_s": 0.0,
+      "wall_step_interval_s": 28.377,
+      "wall_cumulative_s": 28.377,
+      "sim_duration_s": 2.25,
+      "sim_cumulative_s": 2.5,
+      "holder_before": "left",
+      "holder_after": "left",
+      "park_before": "top",
+      "park_after": "top",
+      "faces_before": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "faces_after": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "control_steps_used": 27,
+      "cumulative_control_steps": 30,
+      "retries_used": 0,
+      "cube_pos_after": [
+        0.42,
+        0.0,
+        1.15
+      ],
+      "facelet_after": "WWWWWWGGOBRRBRRWRRRRWGGWGGGYYRYYYYYYGGYOOOOOOBOOBBBBBB",
+      "phase": "solve"
+    },
+    {
+      "op_index": 2,
+      "kind": "twist_side",
+      "source_move": "R",
+      "axis": "y",
+      "quarter_turns": -1,
+      "start_utc": "11:11:33.980",
+      "end_utc": "11:12:11.008",
+      "wall_duration_s": 37.028,
+      "wall_gap_since_prev_s": 0.0003,
+      "wall_step_interval_s": 37.028,
+      "wall_cumulative_s": 65.405,
+      "sim_duration_s": 2.5,
+      "sim_cumulative_s": 5.0,
+      "holder_before": "left",
+      "holder_after": "left",
+      "park_before": "top",
+      "park_after": "side",
+      "faces_before": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "faces_after": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "control_steps_used": 30,
+      "cumulative_control_steps": 60,
+      "retries_used": 0,
+      "cube_pos_after": [
+        0.42,
+        0.0,
+        1.15
+      ],
+      "facelet_after": "WWWWWWGGGWBBRRRRRRRRRGGYGGYYYBYYBYYBGGYOOOOOOOOOWBBWBB",
+      "phase": "solve"
+    },
+    {
+      "op_index": 3,
+      "kind": "twist_top",
+      "source_move": "U'",
+      "axis": "z",
+      "quarter_turns": 1,
+      "start_utc": "11:12:11.008",
+      "end_utc": "11:12:49.081",
+      "wall_duration_s": 38.073,
+      "wall_gap_since_prev_s": 0.0003,
+      "wall_step_interval_s": 38.074,
+      "wall_cumulative_s": 103.479,
+      "sim_duration_s": 2.417,
+      "sim_cumulative_s": 7.417,
+      "holder_before": "left",
+      "holder_after": "left",
+      "park_before": "side",
+      "park_after": "top",
+      "faces_before": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "faces_after": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "control_steps_used": 29,
+      "cumulative_control_steps": 89,
+      "retries_used": 0,
+      "cube_pos_after": [
+        0.42,
+        0.0,
+        1.15
+      ],
+      "facelet_after": "WWGWWGWWGRRRRRRRRRGGYGGYGGYYYBYYBYYBOOOOOOOOOWBBWBBWBB",
+      "phase": "solve"
+    },
+    {
+      "op_index": 4,
+      "kind": "twist_side",
+      "source_move": "R'",
+      "axis": "y",
+      "quarter_turns": 1,
+      "start_utc": "11:12:49.082",
+      "end_utc": "11:13:26.004",
+      "wall_duration_s": 36.923,
+      "wall_gap_since_prev_s": 0.0006,
+      "wall_step_interval_s": 36.923,
+      "wall_cumulative_s": 140.402,
+      "sim_duration_s": 2.5,
+      "sim_cumulative_s": 9.917,
+      "holder_before": "left",
+      "holder_after": "left",
+      "park_before": "top",
+      "park_after": "side",
+      "faces_before": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "faces_after": {
+        "top(+z)": "U",
+        "right_side(-y)": "R",
+        "left_side(+y)": "L"
+      },
+      "control_steps_used": 30,
+      "cumulative_control_steps": 119,
+      "retries_used": 0,
+      "cube_pos_after": [
+        0.42,
+        0.0,
+        1.15
+      ],
+      "facelet_after": "WWWWWWWWWRRRRRRRRRGGGGGGGGGYYYYYYYYYOOOOOOOOOBBBBBBBBB",
+      "phase": "solve"
+    }
+  ],
+  "foundationpose_history": [
+    {
+      "index": 1,
+      "stage": "in_hand",
+      "active_cameras": [
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.41954,
+        -0.00232,
+        1.1556
+      ],
+      "est_rpy_deg": [
+        -13.38,
+        -2.52,
+        -1.39
+      ],
+      "latency_ms": 971.5,
+      "per_camera": [
+        {
+          "camera": "left_wrist_camera",
+          "mode": "register",
+          "mask_pixels": 58156,
+          "depth_residual_mm": 1.56,
+          "range_m": 0.14,
+          "weight": 36.5,
+          "pos_world": [
+            0.41997,
+            -0.00353,
+            1.15957
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "register",
+          "mask_pixels": 11399,
+          "depth_residual_mm": 1.39,
+          "range_m": 0.243,
+          "weight": 12.97,
+          "pos_world": [
+            0.41832,
+            0.00111,
+            1.14442
+          ]
+        }
+      ]
+    },
+    {
+      "index": 2,
+      "stage": "twist_pregrasp",
+      "active_cameras": [
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.41965,
+        -0.00211,
+        1.15493
+      ],
+      "est_rpy_deg": [
+        -11.2,
+        -2.95,
+        -1.72
+      ],
+      "latency_ms": 226.7,
+      "per_camera": [
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 59470,
+          "depth_residual_mm": 2.03,
+          "range_m": 0.141,
+          "weight": 30.53,
+          "pos_world": [
+            0.42003,
+            -0.00335,
+            1.1587
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 11156,
+          "depth_residual_mm": 1.78,
+          "range_m": 0.242,
+          "weight": 11.29,
+          "pos_world": [
+            0.41862,
+            0.00126,
+            1.14474
+          ]
+        }
+      ]
+    },
+    {
+      "index": 3,
+      "stage": "twist_retract",
+      "active_cameras": [
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.41872,
+        -0.00387,
+        1.15008
+      ],
+      "est_rpy_deg": [
+        -11.78,
+        -1.71,
+        -0.43
+      ],
+      "latency_ms": 449.9,
+      "per_camera": [
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 53041,
+          "depth_residual_mm": 1.59,
+          "range_m": 0.144,
+          "weight": 34.12,
+          "pos_world": [
+            0.4203,
+            -0.00821,
+            1.15922
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 27989,
+          "depth_residual_mm": 1.42,
+          "range_m": 0.16,
+          "weight": 29.46,
+          "pos_world": [
+            0.4169,
+            0.00116,
+            1.1395
+          ]
+        }
+      ]
+    },
+    {
+      "index": 4,
+      "stage": "recenter",
+      "active_cameras": [
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.41979,
+        -0.00631,
+        1.1526
+      ],
+      "est_rpy_deg": [
+        -17.02,
+        -1.35,
+        -0.6
+      ],
+      "latency_ms": 207.8,
+      "per_camera": [
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 52596,
+          "depth_residual_mm": 2.59,
+          "range_m": 0.145,
+          "weight": 22.84,
+          "pos_world": [
+            0.42008,
+            -0.00882,
+            1.15832
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 12022,
+          "depth_residual_mm": 1.88,
+          "range_m": 0.246,
+          "weight": 10.56,
+          "pos_world": [
+            0.41914,
+            -0.00088,
+            1.14024
+          ]
+        }
+      ]
+    },
+    {
+      "index": 5,
+      "stage": "twist_pregrasp",
+      "active_cameras": [
+        "head_camera",
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.41806,
+        0.00169,
+        1.15195
+      ],
+      "est_rpy_deg": [
+        -19.78,
+        -1.45,
+        -0.12
+      ],
+      "latency_ms": 247.3,
+      "per_camera": [
+        {
+          "camera": "head_camera",
+          "mode": "track",
+          "mask_pixels": 1867,
+          "depth_residual_mm": 0.97,
+          "range_m": 0.541,
+          "weight": 2.97,
+          "pos_world": [
+            0.41003,
+            0.0051,
+            1.13382
+          ]
+        },
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 57625,
+          "depth_residual_mm": 1.3,
+          "range_m": 0.144,
+          "weight": 38.0,
+          "pos_world": [
+            0.42051,
+            -0.00175,
+            1.15688
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 10335,
+          "depth_residual_mm": 2.27,
+          "range_m": 0.269,
+          "weight": 7.56,
+          "pos_world": [
+            0.40893,
+            0.01763,
+            1.13432
+          ]
+        }
+      ]
+    },
+    {
+      "index": 6,
+      "stage": "twist_retract",
+      "active_cameras": [
+        "head_camera",
+        "left_wrist_camera"
+      ],
+      "est_pos": [
+        0.41901,
+        -0.00238,
+        1.15915
+      ],
+      "est_rpy_deg": [
+        -21.66,
+        0.95,
+        0.12
+      ],
+      "latency_ms": 273.2,
+      "per_camera": [
+        {
+          "camera": "head_camera",
+          "mode": "track",
+          "mask_pixels": 1564,
+          "depth_residual_mm": 2.27,
+          "range_m": 0.543,
+          "weight": 1.86,
+          "pos_world": [
+            0.40909,
+            0.0091,
+            1.13147
+          ]
+        },
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 54044,
+          "depth_residual_mm": 1.74,
+          "range_m": 0.143,
+          "weight": 32.95,
+          "pos_world": [
+            0.41957,
+            -0.00302,
+            1.16072
+          ]
+        }
+      ]
+    },
+    {
+      "index": 7,
+      "stage": "recenter",
+      "active_cameras": [
+        "head_camera",
+        "left_wrist_camera"
+      ],
+      "est_pos": [
+        0.41706,
+        -0.00048,
+        1.15736
+      ],
+      "est_rpy_deg": [
+        -16.01,
+        1.28,
+        0.74
+      ],
+      "latency_ms": 446.7,
+      "per_camera": [
+        {
+          "camera": "head_camera",
+          "mode": "track",
+          "mask_pixels": 3860,
+          "depth_residual_mm": 1.98,
+          "range_m": 0.539,
+          "weight": 2.12,
+          "pos_world": [
+            0.40744,
+            0.00689,
+            1.13627
+          ]
+        },
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 58754,
+          "depth_residual_mm": 1.96,
+          "range_m": 0.143,
+          "weight": 30.35,
+          "pos_world": [
+            0.41773,
+            -0.001,
+            1.15883
+          ]
+        }
+      ]
+    },
+    {
+      "index": 8,
+      "stage": "twist_pregrasp",
+      "active_cameras": [
+        "head_camera",
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.42153,
+        0.00068,
+        1.14613
+      ],
+      "est_rpy_deg": [
+        -17.38,
+        0.08,
+        -0.83
+      ],
+      "latency_ms": 456.8,
+      "per_camera": [
+        {
+          "camera": "head_camera",
+          "mode": "register",
+          "mask_pixels": 218,
+          "depth_residual_mm": 6.09,
+          "range_m": 0.545,
+          "weight": 0.19,
+          "pos_world": [
+            0.40653,
+            0.00259,
+            1.12924
+          ]
+        },
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 55917,
+          "depth_residual_mm": 1.4,
+          "range_m": 0.144,
+          "weight": 36.9,
+          "pos_world": [
+            0.42154,
+            -0.00117,
+            1.15041
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 11231,
+          "depth_residual_mm": 1.66,
+          "range_m": 0.253,
+          "weight": 10.84,
+          "pos_world": [
+            0.42179,
+            0.00694,
+            1.13186
+          ]
+        }
+      ]
+    },
+    {
+      "index": 9,
+      "stage": "twist_retract",
+      "active_cameras": [
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.42219,
+        0.00872,
+        1.11763
+      ],
+      "est_rpy_deg": [
+        -36.78,
+        3.72,
+        -2.08
+      ],
+      "latency_ms": 402.4,
+      "per_camera": [
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 21625,
+          "depth_residual_mm": 2.02,
+          "range_m": 0.174,
+          "weight": 20.0,
+          "pos_world": [
+            0.42219,
+            0.00872,
+            1.11763
+          ]
+        }
+      ]
+    },
+    {
+      "index": 10,
+      "stage": "recenter",
+      "active_cameras": [
+        "head_camera",
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.42245,
+        -0.00373,
+        1.14166
+      ],
+      "est_rpy_deg": [
+        -19.39,
+        0.52,
+        -0.48
+      ],
+      "latency_ms": 748.6,
+      "per_camera": [
+        {
+          "camera": "head_camera",
+          "mode": "register",
+          "mask_pixels": 375,
+          "depth_residual_mm": 5.18,
+          "range_m": 0.548,
+          "weight": 0.31,
+          "pos_world": [
+            0.41446,
+            -0.00193,
+            1.12796
+          ]
+        },
+        {
+          "camera": "left_wrist_camera",
+          "mode": "register",
+          "mask_pixels": 24396,
+          "depth_residual_mm": 1.26,
+          "range_m": 0.149,
+          "weight": 35.85,
+          "pos_world": [
+            0.42245,
+            -0.00432,
+            1.145
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "register",
+          "mask_pixels": 10872,
+          "depth_residual_mm": 1.99,
+          "range_m": 0.259,
+          "weight": 9.14,
+          "pos_world": [
+            0.4227,
+            -0.00148,
+            1.12904
+          ]
+        }
+      ]
+    },
+    {
+      "index": 11,
+      "stage": "twist_pregrasp",
+      "active_cameras": [
+        "head_camera",
+        "left_wrist_camera",
+        "right_wrist_camera"
+      ],
+      "est_pos": [
+        0.4176,
+        0.00195,
+        1.14879
+      ],
+      "est_rpy_deg": [
+        -18.66,
+        0.95,
+        0.02
+      ],
+      "latency_ms": 266.4,
+      "per_camera": [
+        {
+          "camera": "head_camera",
+          "mode": "track",
+          "mask_pixels": 2101,
+          "depth_residual_mm": 1.47,
+          "range_m": 0.543,
+          "weight": 2.52,
+          "pos_world": [
+            0.41015,
+            0.00259,
+            1.13226
+          ]
+        },
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 51751,
+          "depth_residual_mm": 1.3,
+          "range_m": 0.149,
+          "weight": 35.37,
+          "pos_world": [
+            0.42012,
+            -0.00106,
+            1.15342
+          ]
+        },
+        {
+          "camera": "right_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 10681,
+          "depth_residual_mm": 2.22,
+          "range_m": 0.269,
+          "weight": 7.74,
+          "pos_world": [
+            0.40851,
+            0.01546,
+            1.13302
+          ]
+        }
+      ]
+    },
+    {
+      "index": 12,
+      "stage": "twist_retract",
+      "active_cameras": [
+        "left_wrist_camera"
+      ],
+      "est_pos": [
+        0.42056,
+        -0.00578,
+        1.16233
+      ],
+      "est_rpy_deg": [
+        -48.47,
+        2.15,
+        0.47
+      ],
+      "latency_ms": 630.2,
+      "per_camera": [
+        {
+          "camera": "left_wrist_camera",
+          "mode": "register",
+          "mask_pixels": 49185,
+          "depth_residual_mm": 0.91,
+          "range_m": 0.149,
+          "weight": 39.94,
+          "pos_world": [
+            0.42056,
+            -0.00578,
+            1.16233
+          ]
+        }
+      ]
+    },
+    {
+      "index": 13,
+      "stage": "recenter",
+      "active_cameras": [
+        "left_wrist_camera"
+      ],
+      "est_pos": [
+        0.42049,
+        -0.00581,
+        1.1624
+      ],
+      "est_rpy_deg": [
+        -48.05,
+        2.14,
+        0.78
+      ],
+      "latency_ms": 258.3,
+      "per_camera": [
+        {
+          "camera": "left_wrist_camera",
+          "mode": "track",
+          "mask_pixels": 50358,
+          "depth_residual_mm": 0.93,
+          "range_m": 0.149,
+          "weight": 39.67,
+          "pos_world": [
+            0.42049,
+            -0.00581,
+            1.1624
+          ]
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "solved": true,
+    "total_wall_s": 140.43,
+    "ops_executed": 4,
+    "control_steps": 119,
+    "vision_queries": 13,
+    "twists": 4,
+    "handoffs": 0,
+    "reorients": 0,
+    "perception_metrics": {
+      "num_queries": 13,
+      "mesh_path": "/tmp/r2_rubiks_cube_57mm.obj",
+      "mean_latency_ms": 429.7,
+      "median_depth_residual_mm": 1.74,
+      "max_depth_residual_mm": 6.09
+    }
+  }
+}

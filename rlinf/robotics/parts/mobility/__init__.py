@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Interfaces and drivers for mobile robot bases."""
+"""Mobile base interface."""
 
 from .base import MobileBase
-from .lekiwi import LeKiwiBase, body_to_wheel_raw, limit_wheel_raw
 
-__all__ = ["LeKiwiBase", "MobileBase", "body_to_wheel_raw", "limit_wheel_raw"]
+__all__ = ["MobileBase"]

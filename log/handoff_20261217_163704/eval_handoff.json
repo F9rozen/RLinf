@@ -1,0 +1,60 @@
+{
+  "handoff_info": {
+    "holder": "left",
+    "grip_opening": 0.4261,
+    "pose_source": "foundationpose",
+    "in_hand_pose": {
+      "pos_m": [
+        0.41687,
+        0.00723,
+        1.14305
+      ],
+      "rpy_deg": [
+        3.14,
+        -0.44,
+        0.27
+      ]
+    },
+    "shift_from_nominal_mm": 10.51,
+    "wall_duration_s": 31.575,
+    "hud_image": "/home/robot/RLinf-r2/log/handoff_20261217_163704/00_handoff_in_hand_hud.png"
+  },
+  "video_path": null,
+  "report": {
+    "action": "handoff",
+    "timestamp_utc": "2026-12-17 08:37:52 UTC",
+    "trials_run": 1,
+    "trials_succeeded": 1,
+    "success_rate": 1.0,
+    "mean_wall_duration_s": 0.0,
+    "perception_metrics": {
+      "num_queries": 2,
+      "mesh_path": "/tmp/r2_rubiks_cube_57mm.obj",
+      "mean_latency_ms": 1157.0,
+      "median_depth_residual_mm": 4.97,
+      "max_depth_residual_mm": 17.9
+    },
+    "trials": [
+      {
+        "trial": 1,
+        "action": "handoff",
+        "success": true,
+        "holder_after": "left",
+        "grip_opening": 0.4261,
+        "pose_after": {
+          "pos_m": [
+            0.41451,
+            0.00649,
+            1.1452
+          ],
+          "rpy_deg": [
+            2.23,
+            3.67,
+            1.0
+          ]
+        },
+        "hud_after": "/home/robot/RLinf-r2/log/handoff_20261217_163704/trial_01_after.png"
+      }
+    ]
+  }
+}

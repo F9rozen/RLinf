@@ -52,6 +52,7 @@ class R2Robot(Robot):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[Mapping[str, float]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
+        unlock_on_connect: bool = False,
         node_rank: Optional[int] = None,
         name: Optional[str] = None,
     ) -> R2Connection:
@@ -71,6 +72,7 @@ class R2Robot(Robot):
             recovery_cooldown_window=recovery_cooldown_window,
             motion_profile=motion_profile,
             gripper_min_closure=gripper_min_closure,
+            unlock_on_connect=unlock_on_connect,
             node_rank=node_rank,
             worker_name=name,
         )
@@ -109,12 +111,25 @@ class R2Robot(Robot):
         recovery_cooldown_window: float = 10.0,
         motion_profile: Optional[Mapping[str, float]] = None,
         gripper_min_closure: Sequence[float] = (0.0, 0.15),
+        unlock_on_connect: bool = False,
         env_idx: int = 0,
         node_rank: Optional[int] = None,
         worker_rank: int = 0,
         controller_node_rank: Optional[int] = None,
     ) -> R2Robot:
         """Compose an :class:`R2Robot` around one shared :class:`R2Connection`."""
+        ctrl_rank = (
+            controller_node_rank if controller_node_rank is not None else node_rank
+        )
+        unlocked_locally = False
+        if unlock_on_connect and ctrl_rank is None:
+            from ..parts.arms.r2 import unlock_r2_robot
+
+            if not unlock_r2_robot():
+                raise RuntimeError(
+                    "R2 is still faulted after unlock_r2_robot(); refusing to connect."
+                )
+            unlocked_locally = True
         if end_effector_type == "auto":
             from ..parts.arms.r2 import R2Connection
 
@@ -125,9 +140,6 @@ class R2Robot(Robot):
         elif end_effector_type is None:
             end_effector_type = "gripper"
 
-        ctrl_rank = (
-            controller_node_rank if controller_node_rank is not None else node_rank
-        )
         worker_name = (
             f"R2Connection-{worker_rank}-{env_idx}" if ctrl_rank is not None else None
         )
@@ -144,6 +156,7 @@ class R2Robot(Robot):
             recovery_cooldown_window=recovery_cooldown_window,
             motion_profile=motion_profile,
             gripper_min_closure=gripper_min_closure,
+            unlock_on_connect=bool(unlock_on_connect and not unlocked_locally),
             node_rank=ctrl_rank,
             name=worker_name,
         )
@@ -188,6 +201,9 @@ class R2Config(RobotConfig):
 
     gripper_min_closure: list[float] = field(default_factory=lambda: [0.0, 0.15])
     """Smallest closure the ServoJ stream sends to the (left, right) gripper, 0 fully open."""
+
+    unlock_on_connect: bool = False
+    """Whether to run drive power-on, fault clear, and 21-axis enable before opening RFrame."""
 
     controller_node_rank: Optional[int] = None
     """Optional node rank where the RFrame connection worker should be placed."""

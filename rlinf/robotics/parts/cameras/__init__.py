@@ -12,30 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Camera interfaces and registered hardware backends.
-
-Importing this package registers the built-in drivers. Vendor SDKs are loaded
-only when a driver opens or discovers hardware.
-"""
+"""Camera interfaces."""
 
 from .base import BaseCamera, Camera, CameraInfo
 
-# Import built-in drivers to populate the camera registry.
-from .lumos import LumosCamera
-from .orbbec import OrbbecCamera
-from .realsense import RealSenseCamera
-from .uvc import UVCCamera
-from .v4l2 import V4L2Camera
-from .zed import ZEDCamera
-
-__all__ = [
-    "BaseCamera",
-    "Camera",
-    "CameraInfo",
-    "LumosCamera",
-    "OrbbecCamera",
-    "RealSenseCamera",
-    "UVCCamera",
-    "V4L2Camera",
-    "ZEDCamera",
-]
+__all__ = ["BaseCamera", "Camera", "CameraInfo"]
